@@ -48,15 +48,15 @@ url = weights.publish_to_hf_hub(
 ## API reference
 
 ### `weights.download()`
-Downloads and extracts a checkpoint archive from Tinker.
+Downloads a checkpoint's files from Tinker. External weights checkpoints are downloaded directly; a training or sampler checkpoint is first exported as temporary external weights (a short training session on its base model), like `tinker checkpoint download`.
 
 ```python
 adapter_dir = weights.download(
     tinker_path="tinker://run-id/sampler_weights/final",  # Tinker checkpoint path
-    output_dir="./adapter",      # Local directory to extract to
+    output_dir="./adapter",      # Local directory to write the files to
     base_url=None,               # Optional custom Tinker API URL
 )
-# Returns: path to extracted directory
+# Returns: path to the directory holding the files
 ```
 
 ### `weights.build_hf_model()`
@@ -95,10 +95,10 @@ During training, there are two types of checkpoints:
 - **`save_state()`** — Full state (weights + optimizer). Used for **resuming** training.
 - **`save_weights_for_sampler()`** — Weights only. Used for **sampling** and **export**.
 
-The `weights.download()` function works with sampler weights (`save_weights_for_sampler` checkpoints).
+`weights.download()` accepts sampler (`save_weights_for_sampler`), training (`save_state`) and external weights (`save_weights_external`) paths. Sampler and training checkpoints are first exported, which starts a short training session on the base model; external weights are downloaded directly.
 
 ## Common pitfalls
-- `download()` expects a `tinker://` path from `save_weights_for_sampler`, not `save_state`
+- `download()` of a sampler or training checkpoint starts a short training session on its base model to export it (as `tinker checkpoint download` does); downloading external weights does not
 - `build_hf_model()` requires the base model to be downloadable from HuggingFace
 - Set `HF_TOKEN` environment variable for private models and publishing
 - `dtype="bfloat16"` is recommended for most models

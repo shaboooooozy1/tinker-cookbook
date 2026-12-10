@@ -170,7 +170,7 @@ class WeightsDownloadError(WeightsError, RuntimeError):
     """Failed to download weights from Tinker storage.
 
     Raised when the Tinker service cannot be reached, the checkpoint
-    path is invalid, or the download archive is corrupt.  Inherits from
+    path is invalid, or a file fails to download or move into place.  Inherits from
     :class:`RuntimeError` because these are operational failures.
     """
 
