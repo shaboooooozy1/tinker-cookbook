@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import urllib.error
-from collections.abc import Iterator
+import urllib.request
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,7 +16,7 @@ import pytest
 import tinker
 
 from tinker_cookbook.exceptions import WeightsDownloadError
-from tinker_cookbook.weights._download import download
+from tinker_cookbook.weights._download import _HttpOnlyRedirectHandler, _open_url, download
 
 EXTERNAL_PATH = "tinker://run-1/external_weights/my-export"
 SAMPLER_PATH = "tinker://run-1/sampler_weights/final"
@@ -21,11 +24,19 @@ EXPORT_PATH = "tinker://run-2/external_weights/download"
 
 
 class _FakeHTTPResponse:
-    def __init__(self, body: bytes, content_length: int | None):
+    def __init__(
+        self,
+        body: bytes,
+        content_length: int | None,
+        on_read: Callable[[], None] | None = None,
+    ):
         self._body = body
+        self._on_read = on_read
         self.headers = {} if content_length is None else {"Content-Length": str(content_length)}
 
     def read(self, size: int) -> bytes:
+        if self._on_read is not None:
+            self._on_read()
         chunk, self._body = self._body[:size], self._body[size:]
         return chunk
 
@@ -73,14 +84,18 @@ def _clients(
 
 @contextmanager
 def _patched(
-    service_client: MagicMock, bodies: dict[str, bytes], *, truncate_to: int | None = None
+    service_client: MagicMock,
+    bodies: dict[str, bytes],
+    *,
+    truncate_to: int | None = None,
+    on_read: Callable[[], None] | None = None,
 ) -> Iterator[MagicMock]:
-    """Patch the ServiceClient constructor and urlopen; yields the urlopen mock."""
+    """Patch the ServiceClient constructor and URL opening; yields the opener mock."""
 
-    def fake_urlopen(url: str, timeout: float) -> _FakeHTTPResponse:
+    def fake_open_url(url: str) -> _FakeHTTPResponse:
         body = bodies[url]
         sent = body if truncate_to is None else body[:truncate_to]
-        return _FakeHTTPResponse(sent, content_length=len(body))
+        return _FakeHTTPResponse(sent, content_length=len(body), on_read=on_read)
 
     with (
         patch(
@@ -88,11 +103,28 @@ def _patched(
             return_value=service_client,
         ),
         patch(
-            "tinker_cookbook.weights._download.urllib.request.urlopen",
-            side_effect=fake_urlopen,
+            "tinker_cookbook.weights._download._open_url",
+            side_effect=fake_open_url,
         ) as urlopen,
     ):
         yield urlopen
+
+
+@contextmanager
+def _slow_clock(seconds_per_read: float) -> Iterator[Callable[[], None]]:
+    """Patch the download's clock; yields an ``on_read`` hook that advances it."""
+    now = [0.0]
+
+    def advance() -> None:
+        now[0] += seconds_per_read
+
+    with (
+        patch("tinker_cookbook.weights._download.time") as fake_time,
+        # One byte per read, so a short body streams as many chunks.
+        patch("tinker_cookbook.weights._download._CHUNK_SIZE", 1),
+    ):
+        fake_time.monotonic.side_effect = lambda: now[0]
+        yield advance
 
 
 class TestExternalWeights:
@@ -110,6 +142,8 @@ class TestExternalWeights:
         assert result == str(out)
         assert (out / "adapter_config.json").read_bytes() == b"{}"
         assert (out / "weights" / "adapter_model.safetensors").read_bytes() == b"wwwww"
+        # Nothing is left behind from staging.
+        assert sorted(p.name for p in out.iterdir()) == ["adapter_config.json", "weights"]
         rest_client.get_external_weights_urls.assert_called_once_with(EXTERNAL_PATH)
         # An external checkpoint is downloaded as is: no export, no TTL change.
         service_client.create_training_client_from_state.assert_not_called()
@@ -191,6 +225,122 @@ class TestExternalWeights:
             with pytest.raises(WeightsDownloadError, match="signed URL"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            TimeoutError("timed out"),
+            ConnectionResetError("reset by peer"),
+            http.client.IncompleteRead(b"abc", 7),
+        ],
+        ids=["timeout", "connection-reset", "incomplete-read"],
+    )
+    def test_errors_while_streaming_become_weights_download_errors(
+        self, tmp_path: Path, error: Exception
+    ):
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        def fail() -> None:
+            raise error
+
+        with _patched(service_client, {"https://storage/a": b"x"}, on_read=fail):
+            with pytest.raises(WeightsDownloadError, match=r"Failed to download 'a\.bin'"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_refuses_to_replace_a_directory(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "a.json").mkdir()
+        (tmp_path / "a.json" / "keep.txt").write_bytes(b"mine")
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="is a directory"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert (tmp_path / "a.json" / "keep.txt").read_bytes() == b"mine"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_a_directory_created_during_the_download_is_not_replaced(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+
+        def user_creates_a_directory() -> None:
+            (tmp_path / "a.json").mkdir(exist_ok=True)
+            (tmp_path / "a.json" / "keep.txt").write_bytes(b"mine")
+
+        with _patched(
+            service_client, {"https://storage/a": b"{}"}, on_read=user_creates_a_directory
+        ):
+            with pytest.raises(WeightsDownloadError, match="is a directory"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json" / "keep.txt").read_bytes() == b"mine"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_failed_move_restores_the_files_already_moved(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "a.json").write_bytes(b"old")
+        (tmp_path / "b.bin").write_bytes(b"old weights")
+        b_dest = (tmp_path / "b.bin").resolve()
+        real_replace = Path.replace
+        failed = False
+
+        def replace_failing_once_on_b(self: Path, target: str | Path) -> Path:
+            # a.json is already in place when the new b.bin fails to move in.
+            nonlocal failed
+            if Path(target) == b_dest and not failed:
+                failed = True
+                raise OSError("disk full")
+            return real_replace(self, target)
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(Path, "replace", replace_failing_once_on_b),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert failed
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert (tmp_path / "b.bin").read_bytes() == b"old weights"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.bin"]
+
+    def test_originals_that_cannot_be_restored_are_kept(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"b.bin": "https://storage/b"}))
+        (tmp_path / "b.bin").write_bytes(b"old weights")
+        b_dest = (tmp_path / "b.bin").resolve()
+        real_replace = Path.replace
+
+        def replace_never_reaching_b(self: Path, target: str | Path) -> Path:
+            # Both the new file and the restored original fail to move in.
+            if Path(target) == b_dest:
+                raise OSError("disk full")
+            return real_replace(self, target)
+
+        bodies = {"https://storage/b": b"new weights"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(Path, "replace", replace_never_reaching_b),
+        ):
+            with pytest.raises(WeightsDownloadError, match="files they replaced are kept in"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (backup_dir,) = tmp_path.glob(".download-backup-*")
+        assert (backup_dir / "b.bin").read_bytes() == b"old weights"
+
+    def test_a_long_download_never_touches_the_ttl(self, tmp_path: Path):
+        service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        with _slow_clock(seconds_per_read=400) as advance:
+            with _patched(service_client, {"https://storage/a": b"abcd"}, on_read=advance):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"abcd"
+        rest_client.set_checkpoint_ttl_from_tinker_path.assert_not_called()
+
     def test_sdk_errors_become_weights_download_errors(self, tmp_path: Path):
         service_client, rest_client, _ = _clients()
         rest_client.get_external_weights_urls.side_effect = RuntimeError("not found")
@@ -247,6 +397,36 @@ class TestTrainingAndSamplerCheckpoints:
         rest_client.delete_checkpoint_from_tinker_path.assert_not_called()
         service_client.close.assert_called_once_with("errored")
 
+    def test_export_ttl_is_renewed_during_a_long_download(self, tmp_path: Path):
+        service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        # Four one-byte chunks, each taking 400 s (renewed at most every 600 s): the TTL
+        # is set when the URLs are signed, then renewed after 800 s and after 1600 s.
+        with _slow_clock(seconds_per_read=400) as advance:
+            with _patched(service_client, {"https://storage/a": b"abcd"}, on_read=advance):
+                download(tinker_path=SAMPLER_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"abcd"
+        assert (
+            rest_client.set_checkpoint_ttl_from_tinker_path.call_args_list
+            == [call(EXPORT_PATH, 3600)] * 3
+        )
+
+    def test_a_failed_ttl_renewal_does_not_stop_the_download(self, tmp_path: Path):
+        service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        rest_client.set_checkpoint_ttl_from_tinker_path.side_effect = [
+            _future(None),
+            RuntimeError("busy"),
+            _future(None),
+        ]
+
+        with _slow_clock(seconds_per_read=400) as advance:
+            with _patched(service_client, {"https://storage/a": b"abcd"}, on_read=advance):
+                download(tinker_path=SAMPLER_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"abcd"
+        assert rest_client.set_checkpoint_ttl_from_tinker_path.call_count == 3
+
     def test_cleanup_failures_do_not_mask_success(self, tmp_path: Path):
         service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
         rest_client.delete_checkpoint_from_tinker_path.side_effect = RuntimeError("gone")
@@ -289,3 +469,28 @@ class TestSetup:
                 )
 
         constructor.assert_called_once_with(base_url="https://tinker.example.com")
+
+
+class TestRedirects:
+    def _redirect(self, newurl: str) -> urllib.request.Request | None:
+        request = urllib.request.Request("https://storage/a")
+        return _HttpOnlyRedirectHandler().redirect_request(
+            request, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), newurl
+        )
+
+    @pytest.mark.parametrize("newurl", ["ftp://storage/a", "file:///etc/passwd"])
+    def test_refuses_a_redirect_away_from_http(self, newurl: str):
+        with pytest.raises(WeightsDownloadError, match="non-HTTP"):
+            self._redirect(newurl)
+
+    def test_follows_a_redirect_to_https(self):
+        redirected = self._redirect("https://mirror/a")
+        assert redirected is not None
+        assert redirected.full_url == "https://mirror/a"
+
+    def test_urls_are_opened_with_the_http_only_handler(self):
+        with patch("tinker_cookbook.weights._download.urllib.request.build_opener") as build_opener:
+            _open_url("https://storage/a")
+
+        build_opener.assert_called_once_with(_HttpOnlyRedirectHandler)
+        build_opener.return_value.open.assert_called_once_with("https://storage/a", timeout=60)
