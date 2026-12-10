@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -185,16 +186,26 @@ def _download_external_weights(
             )
         destinations[name] = dest
 
-    for name, dest in sorted(destinations.items()):
-        if datetime.now(UTC) >= _as_utc(response.expires) - _RESIGN_MARGIN:
-            response = sign()
-        url = response.urls.get(name)
-        if url is None:
-            raise WeightsDownloadError(
-                f"File {name!r} is no longer listed for {tinker_path!r}; try downloading again."
-            )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _download_file(url, dest, name)
+    # Files are staged and moved into place only once all of them are complete, so a
+    # failed download leaves whatever *out* already holds untouched. Staging inside
+    # *out* keeps the moves on one filesystem.
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base, prefix=".download-") as staging_dir:
+        staged: dict[Path, Path] = {}
+        for name, dest in sorted(destinations.items()):
+            if datetime.now(UTC) >= _as_utc(response.expires) - _RESIGN_MARGIN:
+                response = sign()
+            url = response.urls.get(name)
+            if url is None:
+                raise WeightsDownloadError(
+                    f"File {name!r} is no longer listed for {tinker_path!r}; try downloading again."
+                )
+            staged[dest] = Path(staging_dir) / dest.relative_to(base)
+            staged[dest].parent.mkdir(parents=True, exist_ok=True)
+            _download_file(url, staged[dest], name)
+        for dest, staged_file in staged.items():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staged_file.replace(dest)
 
 
 def _as_utc(moment: datetime) -> datetime:

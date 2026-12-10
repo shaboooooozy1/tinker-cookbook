@@ -158,6 +158,22 @@ class TestExternalWeights:
             with pytest.raises(WeightsDownloadError, match=r"incomplete \(3 of 10 bytes\)"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
+    def test_failed_download_leaves_existing_files_untouched(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "a.json").write_bytes(b"old")
+        (tmp_path / "b.bin").write_bytes(b"old weights")
+
+        # Only 3 bytes of each body arrive: a.json completes, then b.bin is cut short.
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        with _patched(service_client, bodies, truncate_to=3):
+            with pytest.raises(WeightsDownloadError, match="incomplete"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert (tmp_path / "b.bin").read_bytes() == b"old weights"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.bin"]
+
     def test_refuses_non_http_urls(self, tmp_path: Path):
         service_client, _, _ = _clients(_urls_response({"a.bin": "file:///etc/passwd"}))
 
