@@ -48,15 +48,15 @@ url = weights.publish_to_hf_hub(
 ## API reference
 
 ### `weights.download()`
-Downloads and extracts a checkpoint archive from Tinker.
+Downloads a checkpoint's files from Tinker. External weights checkpoints are downloaded directly; a training or sampler checkpoint is first exported as temporary external weights (a short training session on its base model), like `tinker checkpoint download`.
 
 ```python
 adapter_dir = weights.download(
     tinker_path="tinker://run-id/sampler_weights/final",  # Tinker checkpoint path
-    output_dir="./adapter",      # Local directory to extract to
+    output_dir="./adapter",      # Local directory to write the files to
     base_url=None,               # Optional custom Tinker API URL
 )
-# Returns: path to extracted directory
+# Returns: path to the directory holding the files
 ```
 
 ### `weights.build_hf_model()`
