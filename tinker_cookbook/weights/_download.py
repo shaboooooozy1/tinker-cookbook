@@ -1220,7 +1220,9 @@ class _Dir:
             with _named(self.path / name):
                 if self._fd is not None:
                     return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
-                return (self.path / name).lstat()
+                # Not Path.lstat(), which since Python 3.14 no longer goes through
+                # Path.stat(): stat it one way on every version.
+                return (self.path / name).stat(follow_symlinks=False)
         except FileNotFoundError:
             return None
 
