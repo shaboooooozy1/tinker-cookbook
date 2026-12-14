@@ -36,6 +36,7 @@ from tinker_cookbook.weights._download import (
     _HttpOnlyRedirectHandler,
     _identity,
     _is_link,
+    _is_staging_name,
     _NotTheNewDirectory,
     _open_url,
     _others_can_change,
@@ -4240,6 +4241,47 @@ class TestExternalWeights:
         assert (tmp_path / "b.json").read_bytes() == b"old-b"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
 
+    @pytest.mark.parametrize("listed", ["as named", "in upper case"])
+    def test_a_move_back_that_failed_is_not_called_restored(
+        self, tmp_path: Path, file_ops_mode: bool, listed: str
+    ):
+        # The rename that moves the original back fails without taking effect: staging,
+        # listed afresh, still holds the original, even where it lists it in upper case
+        # (an SMB server set not to keep the case of names). It is kept there, and the
+        # error says so.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_listdir = _Dir.move, _Dir.listdir
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name in ("file-1", "backup-0"):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            found = real_listdir(self)
+            if listed == "in upper case" and _is_staging_name(self.path.name):
+                return [entry.upper() for entry in found]
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "listdir", listdir),
+        ):
+            with pytest.raises(WeightsDownloadError) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "were restored" not in str(raised.value)
+        assert "a.json as backup-0" in str(raised.value)
+        (staging,) = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        assert (tmp_path / "b.json").read_bytes() == b"old-b"
+
     @pytest.mark.parametrize("max_open", [32, 3])
     def test_existing_directories_are_held_open_while_the_files_download(
         self, tmp_path: Path, file_ops_mode: bool, max_open: int
@@ -5036,7 +5078,8 @@ class TestExternalWeights:
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "c.json"]
 
     @pytest.mark.parametrize(
-        "planted", ["theirs", "theirs-private", "same-user", "same-user-directory"]
+        "planted",
+        ["theirs", "theirs-private", "same-user", "same-user-upper-case", "same-user-directory"],
     )
     def test_a_file_put_in_place_of_a_staged_one_is_not_taken_for_it(
         self, tmp_path: Path, file_ops_mode: bool, planted: str
@@ -5046,15 +5089,16 @@ class TestExternalWeights:
         # private staging, the move takes effect but its reply is lost, and someone else
         # who can write to the output directory replaces the file there: it too has
         # another owner. Or the move fails without moving anything, and another download
-        # by the same user puts a file there: the staged file is still in staging. Or
-        # the same user removes the staged file and makes a directory there: it is not a
-        # file.
+        # by the same user puts a file there: the staged file is still in staging, even
+        # where staging lists it in upper case (an SMB server set not to keep the case of
+        # names). Or the same user removes the staged file and makes a directory there:
+        # it is not a file.
         if not file_ops_mode:
             pytest.skip("with paths, a failed rename is taken at its word")
         (tmp_path / "a.json").write_bytes(b"old-a")
         urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
-        real_move, real_lstat = _Dir.move, _Dir.lstat
+        real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             if name == "file-1" and planted == "theirs-private":
@@ -5067,7 +5111,7 @@ class TestExternalWeights:
                     (dst.path / dst_name).mkdir()
                 else:
                     (dst.path / dst_name).write_bytes(b"another")
-                if planted == "same-user":
+                if planted in ("same-user", "same-user-upper-case"):
                     raise OSError(errno.EIO, os.strerror(errno.EIO))
                 (self.path / name).unlink()
             real_move(self, name, dst, dst_name)
@@ -5080,12 +5124,19 @@ class TestExternalWeights:
                 return os.stat_result(values)
             return found
 
+        def listdir(self: _Dir) -> list[str]:
+            listed = real_listdir(self)
+            if planted == "same-user-upper-case" and _is_staging_name(self.path.name):
+                return [entry.upper() for entry in listed]
+            return listed
+
         bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
         with (
             _patched(service_client, bodies),
             _shared_staging(tmp_path) if planted == "theirs" else nullcontext(),
             patch.object(_Dir, "move", move),
             patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "listdir", listdir),
         ):
             with pytest.raises(WeightsDownloadError, match="were restored"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
@@ -6935,17 +6986,19 @@ class TestLeftoverStaging:
         with _patched(service_client, {"https://storage/a": b"x"}):
             download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
 
+    # Also as an SMB server set not to keep the case of names lists it (upper case, say).
+    @pytest.mark.parametrize("named", [".0123456789abcdef.download", ".0123456789ABCDEF.DOWNLOAD"])
     def test_a_leftover_staging_directory_is_kept_and_named_in_a_warning(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, named: str
     ):
-        (tmp_path / ".0123456789abcdef.download").mkdir()
-        (tmp_path / ".0123456789abcdef.download" / "backup-0").write_bytes(b"original")
+        (tmp_path / named).mkdir()
+        (tmp_path / named / "backup-0").write_bytes(b"original")
 
         with caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"):
             self._download_one_file(tmp_path)
 
-        assert (tmp_path / ".0123456789abcdef.download" / "backup-0").read_bytes() == b"original"
-        assert ".0123456789abcdef.download" in caplog.text
+        assert (tmp_path / named / "backup-0").read_bytes() == b"original"
+        assert named in caplog.text
         assert "manifest.json" in caplog.text
         assert f"Trust them only if no other user can write to {tmp_path.resolve()}" in (
             caplog.text

@@ -776,7 +776,7 @@ def _warn_about_leftover_staging(root: _Dir) -> None:
     a name alone does not show that a download made the directory.
     """
     try:
-        leftovers = sorted(name for name in root.listdir() if _STAGING_NAME.fullmatch(name))
+        leftovers = sorted(name for name in root.listdir() if _is_staging_name(name))
     except OSError:
         return
     if leftovers:
@@ -1738,7 +1738,7 @@ def _move_all(
                     # owner. With paths, the failure is taken at its word.
                     if staged_now is not None:
                         with contextlib.suppress(OSError):
-                            if file.name not in staging.listdir():
+                            if not _still_staged(staging, file.name):
                                 now = parent.lstat(name)
                                 placement.moved_in = (
                                     now is not None
@@ -1836,7 +1836,7 @@ def _roll_back(
                         # staging, listed afresh (a cached lookup can still show the
                         # name), no longer holds the original. With paths, another
                         # directory may have taken staging's name.
-                        if staging._fd is None or placement.backup in staging.listdir():
+                        if staging._fd is None or _still_staged(staging, placement.backup):
                             raise
                 else:
                     failed.append(placement)
@@ -1918,6 +1918,12 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
             "holds the files downloaded), or move the originals back by hand"
         )
     return "; ".join(notes)
+
+
+def _still_staged(staging: _Dir, name: str) -> bool:
+    """Whether *staging*, listed afresh, lists *name* (a name the download gives an entry
+    there), in any case: an SMB server set not to keep the case of names stores its own."""
+    return name in (entry.lower() for entry in staging.listdir())
 
 
 def _exists(directory: _Dir, name: str) -> bool:
