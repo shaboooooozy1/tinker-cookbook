@@ -39,7 +39,9 @@ _RESIGN_MARGIN = timedelta(minutes=5)
 # While a temporary export is being downloaded, its TTL is reset at least this often,
 # so a long transfer never outlives it.
 _KEEPALIVE_INTERVAL_SECONDS = 600
-_CHUNK_SIZE = 1 << 20
+# The most read from a response at once. read1 allocates this much for every read, even
+# one that returns a single TLS record (16 KiB); 1 MiB made reading up to twice as slow.
+_CHUNK_SIZE = 1 << 16
 _HTTP_SCHEMES = ("https", "http")
 # Files are staged in a directory inside the output directory named with a random hex
 # token and this suffix. The token comes first: the other names a filesystem may give a
@@ -1288,12 +1290,12 @@ class _Tree:
     Each is opened through its parent, one level at a time, and checked: one that
     existed when the destinations were checked must still be that directory, and one
     that did not is created and must be the new one (also when opened again later).
-    Only a few are kept open at a time, so that a checkpoint with many directories does
-    not use up the process's file descriptors. Those still held open by _held_open
-    (*held*, which this takes over) count too, but are never closed to make room: few
-    enough are held that they and the directories on the way to each one fit. Those it
-    opens are kept in *opened*: like *held*, it belongs to the caller, who closes what
-    an interrupt leaves in either.
+    Only a few are kept open at a time, so that a checkpoint with many directories, or
+    a deep one, does not use up the process's file descriptors. Those still held open
+    by _held_open (*held*, which this takes over) count too, but are never closed to
+    make room: few enough are held that they and the directories on the way to each
+    one fit. Those it opens are kept in *opened*: like *held*, it belongs to the caller,
+    who closes what an interrupt leaves in either.
     """
 
     MAX_OPEN = 32
@@ -1356,9 +1358,13 @@ class _Tree:
     def _used(self, rel: tuple[str, ...]) -> _Dir:
         """Mark the open directory *rel* most recently used; close the least if too many."""
         directory = self._open[rel] = self._open.pop(rel)
-        # Never closes *rel* or a directory above it, nor one still held open.
+        # Never closes *rel*, nor one still held open; one above *rel* only once no other
+        # is left to close, as on a path deeper than MAX_OPEN, which would otherwise keep
+        # every directory on it open. get opens it again, and checks it, when it is needed.
         while len(self._open) + len(self._held) > self.MAX_OPEN:
             unused = next((other for other in self._open if other != rel[: len(other)]), None)
+            if unused is None:
+                unused = next((other for other in self._open if other != rel), None)
             if unused is None:
                 break
             self._open.pop(unused).close()
@@ -1795,11 +1801,15 @@ def _move_all(
                                 )
                     raise
                 finally:
-                    # Once the rename has taken effect, or when interrupted around it,
-                    # the file there is the new one only if it looks like it: another
-                    # process may have put its own there since (see _is_new_file).
+                    # Once the rename has taken effect, or when interrupted around it if
+                    # it is the same file, the file there is the new one, but only if it
+                    # still looks like it: another process may have put its own there
+                    # since (see _is_new_file). A file's identity can change as it moves
+                    # to another directory (FAT on Windows), so it is not compared once
+                    # the rename has taken effect.
                     there = parent.lstat(name)
-                    if _is_new_file(placement, there):
+                    same = placement.moved_in or _identity(there) == file.identity
+                    if same and _is_new_file(placement, there):
                         placement.installed = _identity(there)
             if root._fd is None:
                 # With paths, a directory renamed as the last of its files moved in (after
@@ -2057,7 +2067,11 @@ def _download_file(
         expected = _content_length(response.headers.get("Content-Length"))
         while True:
             try:
-                chunk = response.read(_CHUNK_SIZE)
+                # read1, not read: read waits for a whole chunk, however long the body
+                # takes to trickle in (the socket timeout bounds only each wait for more),
+                # while read1 returns what has arrived. So on_progress, which keeps a
+                # temporary export alive, runs at least once per socket timeout.
+                chunk = response.read1(_CHUNK_SIZE)
             except (OSError, http.client.HTTPException) as e:
                 raise network_error(e) from e
             if not chunk:

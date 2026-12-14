@@ -70,7 +70,7 @@ class _FakeHTTPResponse:
         self._on_read = on_read
         self.headers = {} if content_length is None else {"Content-Length": str(content_length)}
 
-    def read(self, size: int) -> bytes:
+    def read1(self, size: int) -> bytes:
         if self._on_read is not None:
             self._on_read()
         chunk, self._body = self._body[:size], self._body[size:]
@@ -81,6 +81,23 @@ class _FakeHTTPResponse:
 
     def __exit__(self, *exc: object) -> None:
         return None
+
+
+class _TricklingHTTPResponse(_FakeHTTPResponse):
+    """A body that arrives a byte at a time, *on_read* running as each byte arrives.
+
+    As in http.client, read(size) waits until *size* bytes have arrived (or the body has
+    ended), while read1(size) returns as soon as any have.
+    """
+
+    def read(self, size: int) -> bytes:
+        received = b""
+        while len(received) < size and (byte := self.read1(1)):
+            received += byte
+        return received
+
+    def read1(self, size: int) -> bytes:
+        return super().read1(min(size, 1))
 
 
 def _urls_response(
@@ -125,13 +142,14 @@ def _patched(
     *,
     truncate_to: int | None = None,
     on_read: Callable[[], None] | None = None,
+    response: type[_FakeHTTPResponse] = _FakeHTTPResponse,
 ) -> Iterator[MagicMock]:
     """Patch the ServiceClient constructor and URL opening; yields the opener mock."""
 
     def fake_open_url(url: str) -> _FakeHTTPResponse:
         body = bodies[url]
         sent = body if truncate_to is None else body[:truncate_to]
-        return _FakeHTTPResponse(sent, content_length=len(body), on_read=on_read)
+        return response(sent, content_length=len(body), on_read=on_read)
 
     with (
         patch(
@@ -4649,28 +4667,31 @@ class TestExternalWeights:
         assert (tmp_path / "sub" / "a.json").read_bytes() == b"new"
         assert len(staging) == 1 and staging[0]._fd is None
 
-    def test_the_directories_above_one_in_use_stay_open(self, tmp_path: Path):
-        # Never closed to make room, so the next file below them is reached without
-        # opening (and checking) them again.
-        urls = {"a/b/c/f.json": "https://storage/f", "a/d/g.json": "https://storage/g"}
+    @pytest.mark.parametrize("max_open", [4, 3])
+    def test_the_directories_above_one_in_use_stay_open(self, tmp_path: Path, max_open: int):
+        # Closed to make room only once no other is left to close (a/b/x here, not a), so
+        # the next file below them is reached without opening (and checking) them again,
+        # unless the path is deeper than MAX_OPEN.
+        names = ["a/b/x/f.json", "a/b/y/z/g.json", "a/c/h.json"]
+        urls = {name: f"https://storage/{i}" for i, name in enumerate(names)}
         service_client, _, _ = _clients(_urls_response(urls))
         real_open_checked = _download._Tree._open_checked
-        opened: list[tuple[str, ...]] = []
+        opened: list[str] = []
 
         def open_checked(self: Any, parent: _Dir, rel: tuple[str, ...], create: bool) -> _Dir:
-            opened.append(rel)
+            opened.append("/".join(rel))
             return real_open_checked(self, parent, rel, create)
 
-        bodies = {"https://storage/f": b"f", "https://storage/g": b"g"}
         with (
-            _patched(service_client, bodies),
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
             patch.object(_download._Tree, "_open_checked", open_checked),
-            patch.object(_download._Tree, "MAX_OPEN", 2),
+            patch.object(_download._Tree, "MAX_OPEN", max_open),
         ):
             download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
-        assert opened == [("a",), ("a", "b"), ("a", "b", "c"), ("a", "d")]
-        assert (tmp_path / "a" / "d" / "g.json").read_bytes() == b"g"
+        again = ["a"] if max_open < 4 else []
+        assert opened == ["a", "a/b", "a/b/x", "a/b/y", "a/b/y/z", *again, "a/c"]
+        assert all((tmp_path / name).read_bytes() == b"new" for name in names)
 
     def test_directories_held_open_are_released_before_cleaning_up(
         self, tmp_path: Path, file_ops_mode: bool
@@ -5090,10 +5111,11 @@ class TestExternalWeights:
         # private staging, the move takes effect but its reply is lost, and someone else
         # who can write to the output directory replaces the file there: it too has
         # another owner. Or the move fails without moving anything, and another download
-        # by the same user puts a file there: the staged file is still in staging, even
-        # where staging lists it in upper case (an SMB server set not to keep the case of
-        # names). Or the same user removes the staged file and makes a directory there:
-        # it is not a file.
+        # by the same user puts a file there, as long as the staged one and of the same
+        # modification time (a filesystem keeping it to 2 seconds, FAT): the staged file
+        # is still in staging, even where staging lists it in upper case (an SMB server
+        # set not to keep the case of names). Or the same user removes the staged file
+        # and makes a directory there: it is not a file.
         if not file_ops_mode:
             pytest.skip("with paths, a failed rename is taken at its word")
         (tmp_path / "a.json").write_bytes(b"old-a")
@@ -5110,10 +5132,13 @@ class TestExternalWeights:
             if name == "file-1":
                 if planted == "same-user-directory":
                     (dst.path / dst_name).mkdir()
+                elif planted in ("same-user", "same-user-upper-case"):
+                    mtime = (self.path / name).stat().st_mtime_ns
+                    (dst.path / dst_name).write_bytes(b"other")
+                    os.utime(dst.path / dst_name, ns=(mtime, mtime))
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
                 else:
                     (dst.path / dst_name).write_bytes(b"another")
-                if planted in ("same-user", "same-user-upper-case"):
-                    raise OSError(errno.EIO, os.strerror(errno.EIO))
                 (self.path / name).unlink()
             real_move(self, name, dst, dst_name)
 
@@ -5145,6 +5170,8 @@ class TestExternalWeights:
         assert (tmp_path / "a.json").read_bytes() == b"old-a"
         if planted == "same-user-directory":
             assert (tmp_path / "b.json").is_dir()
+        elif planted.startswith("same-user"):
+            assert (tmp_path / "b.json").read_bytes() == b"other"
         else:
             assert (tmp_path / "b.json").read_bytes() == b"another"
 
@@ -5719,8 +5746,74 @@ class TestExternalWeights:
             expected = b"old" if fail else b"new"
             assert all((tmp_path / name).read_bytes() == expected for name in names)
         # The output dir, staging, MAX_OPEN directories (held open, or open to move files
-        # into; or the chain of 2 being used, if more) and the one being opened.
-        assert peak[0] <= 2 + max(max_open, 2) + 1
+        # into; or the one being used, if none) and the one being opened.
+        assert peak[0] <= 2 + max(max_open, 1) + 1
+        assert open_now[0] == 0
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the path is longer than MAX_PATH")
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_a_path_deeper_than_max_open_uses_a_bounded_number_of_descriptors(
+        self, tmp_path: Path, file_ops_mode: bool, existing: bool, fail: bool
+    ):
+        # Once no other is left to close, the directories above the one used are closed
+        # too, and opened again (and checked) when they are needed: for a file higher up
+        # the path, for "z" after it, and to undo the move. Otherwise each directory on
+        # the path takes a descriptor: one deep enough runs the process out of them, and
+        # undoing the move can then fail too, for want of one to open "0" again.
+        parts = ["d"] * 80
+        names = ["0/x.bin", "/".join([*parts, "w.bin"]), "/".join([*parts[:40], "v.bin"])]
+        names.append("z/y.bin")
+        (tmp_path / "0").mkdir()
+        (tmp_path / "0" / "x.bin").write_bytes(b"old")
+        if existing:
+            for name in names[1:3]:
+                (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / name).write_bytes(b"old")
+        urls = {name: f"https://storage/{i}" for i, name in enumerate(names)}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_open_dir_fd, real_close, real_move = _download._open_dir_fd, _Dir.close, _Dir.move
+        open_now, peak = [0], [0]
+
+        def counting_open(*args: Any, **kwargs: Any) -> int:
+            open_now[0] += 1
+            peak[0] = max(peak[0], open_now[0])
+            return real_open_dir_fd(*args, **kwargs)
+
+        def counting_close(self: _Dir) -> None:
+            if self._fd is not None:
+                open_now[0] -= 1
+            real_close(self)
+
+        def last_move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if fail and dst.path.name == "z" and name.startswith("file-"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_download, "_open_dir_fd", counting_open),
+            patch.object(_Dir, "close", counting_close),
+            patch.object(_Dir, "move", last_move_fails),
+        ):
+            if fail:
+                with pytest.raises(WeightsDownloadError, match="were restored"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        if not fail:
+            assert all((tmp_path / name).read_bytes() == b"new" for name in names)
+        elif existing:
+            assert all((tmp_path / name).read_bytes() == b"old" for name in names[:3])
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["0", "d"]
+        else:
+            # The directories it made are removed again.
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["0"]
+            assert (tmp_path / "0" / "x.bin").read_bytes() == b"old"
+        # The output dir, staging, MAX_OPEN directories (held open, or open to move files
+        # into) and the one being opened.
+        assert peak[0] <= 2 + _download._Tree.MAX_OPEN + 1
         assert open_now[0] == 0
 
     def test_the_manifest_is_kept_while_staging_cannot_be_emptied(
@@ -5959,13 +6052,19 @@ class TestExternalWeights:
             assert not (tmp_path / "b.json").exists()
 
     @pytest.mark.parametrize("with_originals", [False, True])
-    @pytest.mark.parametrize("how", ["replaced", "removed_then_made", "rewritten"])
+    @pytest.mark.parametrize(
+        "how", ["replaced", "removed_then_made", "rewritten", "same_time_resized", "same_time_link"]
+    )
     def test_a_file_written_where_a_new_one_has_just_moved_in_is_left_alone_on_rollback(
         self, tmp_path: Path, with_originals: bool, how: str
     ):
         # Just after this download moves its a.json in, before it looks the file up,
         # another process replaces it, removes it (and later puts its own there, which
-        # can be given the same inode number), or writes into it.
+        # can be given the same inode number), or writes into it. Or it replaces it with
+        # an entry of the same modification time (a filesystem keeping it to 2 seconds,
+        # FAT) that only its size, or its type, tells apart.
+        if how == "same_time_link" and os.utime not in os.supports_follow_symlinks:
+            pytest.skip("the modification time of a symlink cannot be set here")
         if with_originals:
             (tmp_path / "a.json").write_bytes(b"old a")
             (tmp_path / "b.json").write_bytes(b"old b")
@@ -5982,6 +6081,17 @@ class TestExternalWeights:
                 path.replace(tmp_path / "a.json")
             written.append(how)
 
+        def put_theirs_at_the_same_time() -> None:
+            mtime = (tmp_path / "a.json").stat().st_mtime_ns
+            other = tmp_path / "other"
+            if how == "same_time_resized":
+                other.write_bytes(b"new A, longer")
+            else:
+                other.symlink_to("new A")  # As long as the new file.
+            os.utime(other, ns=(mtime, mtime), follow_symlinks=False)
+            other.replace(tmp_path / "a.json")
+            written.append(how)
+
         def other_writer_then_move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             if dst_name == "b.json" and name.startswith("file-"):
                 if how == "removed_then_made":
@@ -5993,6 +6103,8 @@ class TestExternalWeights:
                     write_theirs(tmp_path / "other")
                 elif how == "rewritten":
                     write_theirs(tmp_path / "a.json")
+                elif how.startswith("same_time"):
+                    put_theirs_at_the_same_time()
                 else:
                     (tmp_path / "a.json").unlink()
 
@@ -6005,7 +6117,12 @@ class TestExternalWeights:
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
         assert written == [how]
-        assert (tmp_path / "a.json").read_bytes() == b"new A"
+        if how == "same_time_link":
+            assert os.readlink(tmp_path / "a.json") == "new A"
+        elif how == "same_time_resized":
+            assert (tmp_path / "a.json").read_bytes() == b"new A, longer"
+        else:
+            assert (tmp_path / "a.json").read_bytes() == b"new A"
         if with_originals:
             assert (tmp_path / "b.json").read_bytes() == b"old b"
             assert "a.json as backup-0" in str(raised.value)
@@ -6013,6 +6130,98 @@ class TestExternalWeights:
             assert (staging / "backup-0").read_bytes() == b"old a"
         else:
             assert not (tmp_path / "b.json").exists()
+
+    @pytest.mark.parametrize("theirs", [False, True])
+    def test_a_new_file_whose_staged_copy_could_not_be_looked_up_is_known_by_its_number(
+        self, tmp_path: Path, file_ops_mode: bool, theirs: bool
+    ):
+        # With a descriptor, the staged copy of a.json cannot be looked up just before it
+        # is moved in (the share drops for a moment), so what it looks like is not known:
+        # the new file is told apart from another process's by its identity, taken as it
+        # was staged. A later move fails, and the rollback takes the new file out, but
+        # leaves one another process has put in its place.
+        if not file_ops_mode:
+            pytest.skip("with paths, the staged copy must be found before it is moved")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        missed: list[str] = []
+        moved: dict[str, str] = {}
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            caller = sys._getframe(1).f_code
+            if name.startswith("file-") and not missed and caller is _download._move_all.__code__:
+                missed.append(name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json":
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+            moved[name] = dst_name
+            if theirs:
+                (tmp_path / "other").write_bytes(b"new A")
+                (tmp_path / "other").replace(tmp_path / "a.json")
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="disk full"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert moved == {missed[0]: "a.json"}
+        assert sorted(p.name for p in tmp_path.iterdir()) == (["a.json"] if theirs else [])
+        if theirs:
+            assert (tmp_path / "a.json").read_bytes() == b"new A"
+
+    @pytest.mark.parametrize("with_original", [False, True])
+    def test_a_move_in_that_took_effect_is_undone_though_it_cannot_be_looked_up_after(
+        self, tmp_path: Path, file_ops_mode: bool, with_original: bool
+    ):
+        # The rename of a.json into place takes effect but reports a failure (its reply
+        # was lost), and the lookup just after it fails too (the share drops for a
+        # moment). Staging, listed afresh, no longer holds the staged file: it was moved
+        # in, and the rollback takes it out, as it does once a move has taken effect.
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed rename is taken at its word")
+        if with_original:
+            (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == "a.json" and name.startswith("file-"):
+                events.append("moved in")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            caller = sys._getframe(1).f_code
+            if events and name == "a.json" and caller is _download._move_all.__code__:
+                events.append("looked up")
+                if len(events) == 3:  # Just after the one that finds it moved in.
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["moved in", "looked up", "looked up"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == (["a.json"] if with_original else [])
+        if with_original:
+            assert (tmp_path / "a.json").read_bytes() == b"old-a"
 
     def test_a_file_name_that_is_not_utf_8_is_refused(self, tmp_path: Path):
         # os.fsdecode's form of the Latin-1 name b"caf\xe9.bin".
@@ -6988,6 +7197,37 @@ class TestTrainingAndSamplerCheckpoints:
         assert (tmp_path / "a.bin").read_bytes() == b"abcdefgh"
         assert rest_client.set_checkpoint_ttl_from_tinker_path.call_count == 5
 
+    def test_export_ttl_is_renewed_while_a_slow_file_trickles_in(self, tmp_path: Path):
+        service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        now = [0.0]
+        renewed_at: list[float] = []
+        rest_client.set_checkpoint_ttl_from_tinker_path.side_effect = lambda *_: (
+            renewed_at.append(now[0]) or _future(None)
+        )
+
+        def byte_arrives() -> None:
+            now[0] += 400
+
+        # Ten bytes, one every 400 s, read in chunks of the real size: the file takes
+        # longer than the export's TTL to arrive, so the TTL must be renewed while it does.
+        body = b"0123456789"
+        with (
+            patch("tinker_cookbook.weights._download.time") as fake_time,
+            _patched(
+                service_client,
+                {"https://storage/a": body},
+                on_read=byte_arrives,
+                response=_TricklingHTTPResponse,
+            ),
+        ):
+            fake_time.monotonic.side_effect = lambda: now[0]
+            download(tinker_path=SAMPLER_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == body
+        # Renewed when the URLs are signed, then by the first byte to arrive 600 s or more
+        # after each renewal; reading whole chunks would renew it only at 4400 s.
+        assert renewed_at == [0, 800, 1600, 2400, 3200, 4000]
+
     def test_cleanup_failures_do_not_mask_success(self, tmp_path: Path):
         service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
         rest_client.delete_checkpoint_from_tinker_path.side_effect = RuntimeError("gone")
@@ -7051,12 +7291,42 @@ class _RedirectingHandler(http.server.BaseHTTPRequestHandler):
         return None
 
 
-@pytest.fixture
-def redirecting_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """A local HTTP server that redirects; yields its base URL."""
+class _TricklingHandler(http.server.BaseHTTPRequestHandler):
+    """Sends a body a byte at a time, each once the client reports the one before."""
+
+    # Released by the client each time it reports progress.
+    progress = threading.Semaphore(0)
+
+    def do_GET(self) -> None:
+        chunked = self.path == "/chunked"
+        self.send_response(200)
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", "4")
+        self.end_headers()
+        for byte in b"abcd":
+            piece = bytes([byte])
+            self.wfile.write(b"1\r\n%s\r\n" % piece if chunked else piece)
+            # The body ends early unless the client reports the byte before it waits
+            # for more.
+            if not self.progress.acquire(timeout=10):
+                return
+        if chunked:
+            self.wfile.write(b"0\r\n\r\n")
+
+    def log_message(self, format: str, *args: object) -> None:
+        return None
+
+
+@contextmanager
+def _local_server(
+    handler: type[http.server.BaseHTTPRequestHandler], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[str]:
+    """Serve *handler* on a local port, reached without a proxy; yields its base URL."""
     for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
         monkeypatch.delenv(var, raising=False)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingHandler)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -7065,6 +7335,21 @@ def redirecting_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.fixture
+def redirecting_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """A local HTTP server that redirects; yields its base URL."""
+    with _local_server(_RedirectingHandler, monkeypatch) as url:
+        yield url
+
+
+@pytest.fixture
+def trickling_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """A local HTTP server that sends bodies a byte at a time; yields its base URL."""
+    _TricklingHandler.progress = threading.Semaphore(0)
+    with _local_server(_TricklingHandler, monkeypatch) as url:
+        yield url
 
 
 class TestRedirects:
@@ -7165,3 +7450,22 @@ class TestRedirectsOverHTTP:
             _download_file(f"{redirecting_server}/to-http", directory, "staged", "a.bin")
 
         assert (tmp_path / "staged").read_bytes() == b"weights"
+
+
+class TestSlowBodiesOverHTTP:
+    @pytest.mark.parametrize("framing", ["content-length", "chunked"])
+    def test_progress_is_reported_as_the_body_arrives(
+        self, trickling_server: str, tmp_path: Path, framing: str
+    ):
+        # Each byte is sent only once the one before is reported, so a read that waits
+        # for a whole chunk before returning never gets the rest of the body.
+        with _Dir.open(tmp_path) as directory:
+            _download_file(
+                f"{trickling_server}/{framing}",
+                directory,
+                "staged",
+                "a.bin",
+                on_progress=_TricklingHandler.progress.release,
+            )
+
+        assert (tmp_path / "staged").read_bytes() == b"abcd"
