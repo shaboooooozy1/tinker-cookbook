@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import http.client
+import json
 import logging
-import shutil
-import tempfile
+import os
+import re
+import secrets
+import stat
+import sys
 import time
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import IO, Literal
 
 import tinker
 
 from tinker_cookbook.exceptions import WeightsDownloadError
+
+if sys.platform != "win32":
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +41,45 @@ _RESIGN_MARGIN = timedelta(minutes=5)
 _KEEPALIVE_INTERVAL_SECONDS = 600
 _CHUNK_SIZE = 1 << 20
 _HTTP_SCHEMES = ("https", "http")
+# Files are staged in a directory inside the output directory named with a random hex
+# token and this suffix. The token comes first: the other names a filesystem may give a
+# directory (8.3 short names on FAT and NTFS, mangled names on SMB) either keep the start
+# of its name, and so need the token too, or contain ~ (some FAT drivers name it ~1),
+# which _PORTABLE_NAME refuses.
+_STAGING_SUFFIX = ".download"
+_STAGING_NAME = re.compile(r"\.[0-9a-f]{16}" + re.escape(_STAGING_SUFFIX))
+_STAGING_SHAPE = f".<16 hex digits>{_STAGING_SUFFIX}"
+# The characters a name in a checkpoint may use (POSIX's portable filename characters).
+# Others can name other files or directories: ~ in 8.3 short names and SMB's mangled names
+# (DOWNLO~1, TCWF25~X.TXT), \ on Windows and SMB, and characters such as the yen sign
+# that an SMB server using a legacy character set (Shift JIS, EUC-JP) turns into \.
+_PORTABLE_NAME = re.compile(r"[A-Za-z0-9._-]+")
+# Names Windows does not keep as they are: it drops a trailing dot, and reads these, with
+# or without an extension, as devices. An SMB server lists an entry named so only under a
+# mangled name.
+_WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?", re.IGNORECASE)
+# The inode number a FUSE filesystem that does not number the entries it lists (smbnetfs,
+# sshfs) lists each of them with (FUSE_UNKNOWN_INO).
+_UNKNOWN_INO = 0xFFFFFFFF
+# What _same_entry compares.
+_ENTRY_FIELDS = ("st_mode", "st_size", "st_nlink", "st_mtime_ns", "st_ctime_ns")
+# What a download puts in its staging directory: staged files and the originals moved
+# aside, and a manifest saying which checkpoint file each of them is.
+_STAGED_ENTRY = re.compile(r"(?:file|backup)-[0-9]+")
+_MANIFEST = "manifest.json"
+# How long a download waits for others moving files into the same directory (see
+# _one_move_at_a_time) before it moves its own in regardless.
+_MOVE_WAIT_SECONDS = 60.0
+# st_reparse_tag of a Windows directory junction (stat defines it only on Windows).
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+# Whether files can be written, moved and deleted relative to open directory descriptors
+# without following symlinks (Linux, macOS). See _Dir.
+_FD_OPS = (
+    hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+    and {os.open, os.mkdir, os.rename, os.unlink, os.rmdir, os.stat} <= os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+)
 
 
 def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) -> str:
@@ -43,10 +92,64 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     model, downloads the exported files, then deletes the export and closes the
     session.
 
-    Each file is fetched from a signed URL. Files whose path would land outside
-    *output_dir* are rejected before anything is written. Files are moved into
-    *output_dir* only once all of them have downloaded, and all together: if the
-    download fails, files already in *output_dir* are left as they were.
+    Each file is fetched from a signed URL. A file whose path would land outside
+    *output_dir*, or reach it through a symlink inside it, is rejected before anything
+    is written, as is one whose path has a name with characters other than ASCII
+    letters, digits, ``.``, ``_`` and ``-``, a name ending in ``.``, or a Windows device
+    name (such as ``con`` or ``aux.json``). So is one whose path reaches an existing
+    file or directory by a name that its directory does not list (checked in directories
+    the download can list; a name listed only in another case counts if it is listed for
+    the same file, or, where the filesystem lists no inode numbers, if it is the only
+    one, the name does not have the shape of an 8.3 name, which an SMB server may read
+    as another (eight characters at most before the last dot and three at most after it,
+    such as ``README.md``), and it finds the only entry there of that mode, size, link
+    count and times). Where the filesystem ignores case, names of a checkpoint that
+    differ only in case are one name: of two files, the one moved in last is kept (or,
+    if their names have the shape of 8.3 names and the filesystem lists no inode
+    numbers, the download fails), and of two directories it is to make, or a file and a
+    directory, the second cannot be made, and it fails.
+
+    Files are staged in a hidden ``.<random>.download`` directory inside *output_dir*
+    and moved into place only once all of them have downloaded, and all together: if the
+    download fails, files already in *output_dir* are left as they were (but for one
+    gone when it was to be moved aside, which another download may have moved: the new
+    file is left in its place) and the directories it made inside *output_dir* that are
+    still empty are removed (not *output_dir* itself), unless it fails on finding an
+    entry it did not expect where it moves a file or makes a directory (as when another
+    download of the checkpoint moves files in at the same time): then nothing is moved
+    back, and *output_dir* can hold new files and old ones. The files it moved in stay,
+    and the originals it moved aside stay in the staging directory, all named in the
+    error. To finish, download again (once a download succeeds, every file is the new
+    one), then delete the staging directory, which also holds the files downloaded; or
+    move the originals back by hand, as its ``manifest.json`` says. Replacing files
+    therefore needs room for the new checkpoint while the old one is still there, and
+    permission to rename entries in each directory that receives a file. Being created
+    in the staging directory, the files get the group, mode and ACL (from its default
+    ACL) that a file created directly in *output_dir* gets (in a setgid *output_dir*,
+    its group), not those a subdirectory with another group or default ACL would give,
+    and a file that is replaced does not keep its own. If the process is killed while
+    files are moved into place, *output_dir* can be left with some new files, some
+    original ones and some missing: the originals stay in the staging directory, whose
+    ``manifest.json`` says which file each one is, and the next download into the same
+    *output_dir* logs a warning naming it (if it can list *output_dir*).
+
+    *output_dir* and the directories above it are trusted: a symlink in that path is
+    followed. Inside it, the download checks that each directory it writes into is the
+    one it saw when it started, and that the entry a file replaces, if any, is listed
+    under that name just before it is replaced (as one another download of the
+    checkpoint makes is), so changes another user makes there while it runs make it fail
+    rather than write elsewhere or replace a file the name is only another name for
+    (unless made in the instant between that check and the move). Overlapping downloads
+    into one *output_dir* move their files in one at a time on one machine (not on
+    Windows, nor where *output_dir* cannot be read; each waits a minute at most for the
+    others), but can fail when the checkpoint has subdirectories, when they run on
+    different machines, or on an SMB share that does not keep the case of names, and
+    those of different checkpoints can leave files of both. Changes made before it starts, such
+    as renaming one of your subdirectories to a name the checkpoint writes into, cannot
+    be told apart from your own layout: prefer an *output_dir* only you can write. On a
+    filesystem with fixed modes, where the staging directory cannot be made private, the
+    download is refused unless everyone who could change it can already rename and
+    replace the entries of *output_dir*.
 
     Args:
         tinker_path: Tinker checkpoint path, e.g.
@@ -62,7 +165,8 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     Raises:
         WeightsDownloadError: If the path is invalid, the service cannot be reached,
             the export or a download fails, the checkpoint lists an unsafe file path,
-            or a file would replace a directory in *output_dir*.
+            a file would replace a directory in *output_dir*, or the files cannot be
+            written there.
 
     Example::
 
@@ -107,6 +211,9 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
         else:
             _export_and_download(service_client, rest_client, tinker_path, out)
         status = "success"
+    except OSError as e:
+        # Creating the output or staging directory, or writing and moving files in it.
+        raise WeightsDownloadError(f"Failed to write the checkpoint to {output_dir}: {e}") from e
     finally:
         try:
             service_client.close(status).result()
@@ -164,38 +271,37 @@ def _download_external_weights(
     """Download every file of an external weights checkpoint into *out*.
 
     Signed URLs are fetched again when they are about to expire. With
-    *renew_ttl_seconds*, the checkpoint's TTL is reset each time, and at least every
-    ``_KEEPALIVE_INTERVAL_SECONDS`` while files stream, so it outlives the download.
-    Without it (a user's own checkpoint), the TTL is never touched.
+    *renew_ttl_seconds*, the checkpoint's TTL is also reset each time, and at least
+    every ``_KEEPALIVE_INTERVAL_SECONDS`` while files stream, so it outlives the
+    download; a failed reset only logs a warning. Without it (a user's own
+    checkpoint), the TTL is never touched.
     """
     last_renewal = time.monotonic()
 
-    def sign() -> tinker.types.ExternalWeightsUrlsResponse:
+    def renew_ttl(ttl_seconds: int) -> None:
         nonlocal last_renewal
-        try:
-            response = rest_client.get_external_weights_urls(tinker_path).result()
-            if renew_ttl_seconds is not None:
-                rest_client.set_checkpoint_ttl_from_tinker_path(
-                    tinker_path, renew_ttl_seconds
-                ).result()
-                last_renewal = time.monotonic()
-        except Exception as e:
-            raise WeightsDownloadError(
-                f"Failed to get download URLs for {tinker_path!r}. "
-                "Check that the checkpoint path is valid and the checkpoint has not expired."
-            ) from e
-        return response
-
-    def keepalive(ttl_seconds: int) -> None:
-        nonlocal last_renewal
-        if time.monotonic() - last_renewal < _KEEPALIVE_INTERVAL_SECONDS:
-            return
         last_renewal = time.monotonic()
         try:
             rest_client.set_checkpoint_ttl_from_tinker_path(tinker_path, ttl_seconds).result()
         except Exception:
             # The export still has the rest of its TTL; the next renewal may succeed.
             logger.warning("Failed to renew the TTL of %s during the download.", tinker_path)
+
+    def sign() -> tinker.types.ExternalWeightsUrlsResponse:
+        try:
+            response = rest_client.get_external_weights_urls(tinker_path).result()
+        except Exception as e:
+            raise WeightsDownloadError(
+                f"Failed to get download URLs for {tinker_path!r}. "
+                "Check that the checkpoint path is valid and the checkpoint has not expired."
+            ) from e
+        if renew_ttl_seconds is not None:
+            renew_ttl(renew_ttl_seconds)
+        return response
+
+    def keepalive(ttl_seconds: int) -> None:
+        if time.monotonic() - last_renewal >= _KEEPALIVE_INTERVAL_SECONDS:
+            renew_ttl(ttl_seconds)
 
     on_progress = (lambda: keepalive(renew_ttl_seconds)) if renew_ttl_seconds is not None else None
 
@@ -204,84 +310,1619 @@ def _download_external_weights(
         raise WeightsDownloadError(f"Checkpoint {tinker_path!r} has no files to download.")
 
     base = out.resolve()
-    destinations: dict[str, Path] = {}
-    for name in response.urls:
-        dest = (out / name).resolve()
-        if dest == base or not dest.is_relative_to(base):
+    destinations, found_dirs, found_files = _check_destinations(base, response.urls)
+    # The directories the files go into, in the order they are moved in (see below).
+    order = list(dict.fromkeys(rel[:-1] for rel in sorted(destinations.values())))
+
+    # Files are staged and moved into place only once all of them are complete, so a
+    # failed download leaves whatever *out* already holds untouched. Staging inside
+    # *out* keeps the moves on one filesystem. Every write, move and delete below goes
+    # through directory handles that never follow a symlink, and each directory is
+    # checked to be the one seen above (see _Dir and _Tree), so a directory swapped
+    # while the download runs cannot redirect them.
+    base.mkdir(parents=True, exist_ok=True)
+    with _Dir.open(base) as root:
+        _warn_about_leftover_staging(root)
+        # The directories are held open before staging exists, so that an interrupt
+        # while they are opened leaves nothing behind.
+        with _held_open(root, found_dirs, order) as held:
+            staging: _Dir | None = None
+            # The directories _Tree opens, so that any an interrupt leaves open are
+            # closed below.
+            opened: dict[tuple[str, ...], _Dir] = {}
+            staged: list[_Staged] = []
+            # The names in staging of the originals a failed move could not put back.
+            kept: list[str] = []
+            succeeded = False
+            try:
+                # Assigned, not entered with a with statement: an interrupt cannot come
+                # between its return and the assignment (Python does not check for one
+                # there, unless a tracer such as a debugger's runs Python code in
+                # between), so from the moment it exists the cleanup below removes it.
+                staging = root.new_staging_subdir()
+                # In path order, so that files in the same directory are moved together.
+                for i, (name, rel) in enumerate(sorted(destinations.items(), key=lambda d: d[1])):
+                    if datetime.now(UTC) >= _as_utc(response.expires) - _RESIGN_MARGIN:
+                        response = sign()
+                    url = response.urls.get(name)
+                    if url is None:
+                        raise WeightsDownloadError(
+                            f"File {name!r} is no longer listed for {tinker_path!r}; "
+                            "try downloading again."
+                        )
+                    file = _Staged(rel, f"file-{i}", f"backup-{i}", rel in found_files)
+                    file.identity = _download_file(
+                        url, staging, file.name, name, on_progress=on_progress
+                    )
+                    staged.append(file)
+                _write_manifest(staging, staged)
+                _move_into_place(root, staging, staged, found_dirs, held, opened, kept)
+                succeeded = True
+            finally:
+                try:
+                    # Closed first: removing staging may need the descriptors they hold.
+                    _close_all(opened, held)
+                finally:
+                    if staging is not None:
+                        # Originals that a failed move could not put back stay in staging.
+                        try:
+                            root.remove_staging(
+                                staging,
+                                keep_backups=not succeeded,
+                                backups=kept,
+                            )
+                        except OSError:
+                            logger.warning(
+                                "Failed to remove the staging directory %s.", staging.path
+                            )
+                        finally:
+                            staging.close()
+
+
+# A directory's listing: the names it lists, each with the inode number it lists it
+# with (see _list_numbered), or None if it cannot be listed; and (st_dev, st_ino) of the
+# staging directories in it.
+_Listing = tuple[dict[str, int | None] | None, set[tuple[int, int]]]
+
+
+def _check_destinations(
+    base: Path, names: Iterable[str]
+) -> tuple[
+    dict[str, tuple[str, ...]], dict[tuple[str, ...], tuple[int, int]], set[tuple[str, ...]]
+]:
+    """Map each checkpoint file name to its path parts under *base*, refusing unsafe ones.
+
+    Names are read lexically: a symlink inside *base* is never followed to find where a
+    file goes. Everything that would make the download fail once all files are fetched
+    is refused here, before any file is fetched. Also returns (st_dev, st_ino) of each
+    directory under *base* that a file goes into and that already exists, and the path
+    parts of each file that already exists.
+    """
+    destinations: dict[str, tuple[str, ...]] = {}
+    listed_as: dict[tuple[str, ...], str] = {}
+    for name in names:
+        pure = PurePath(name)
+        rel = pure.parts
+        # A backslash separates names on Windows, and SMB reads it so on any system.
+        if not rel or pure.anchor or ".." in rel or "\0" in name or "\\" in name:
             raise WeightsDownloadError(
                 f"Unsafe file path {name!r} in checkpoint (path traversal). "
                 "The checkpoint may be corrupted or malicious."
             )
-        if dest.is_dir():
+        # In any directory: a download into a subdirectory stages there. Spelled as a
+        # filesystem may read it (see _as_read).
+        if any(_is_staging_name(part) for part in rel):
             raise WeightsDownloadError(
-                f"Cannot download {name!r}: {dest} is a directory. "
-                "Move it away or choose another output directory."
+                f"Cannot download {name!r}: names like {_STAGING_SHAPE} are used for "
+                "staging. The checkpoint may be corrupted or malicious."
             )
-        destinations[name] = dest
-
-    # Files are staged and moved into place only once all of them are complete, so a
-    # failed download leaves whatever *out* already holds untouched. Staging inside
-    # *out* keeps the moves on one filesystem.
-    base.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=base, prefix=".download-") as staging_dir:
-        staged: dict[Path, Path] = {}
-        for name, dest in sorted(destinations.items()):
-            if datetime.now(UTC) >= _as_utc(response.expires) - _RESIGN_MARGIN:
-                response = sign()
-            url = response.urls.get(name)
-            if url is None:
-                raise WeightsDownloadError(
-                    f"File {name!r} is no longer listed for {tinker_path!r}; try downloading again."
-                )
-            staged[dest] = Path(staging_dir) / "files" / dest.relative_to(base)
-            _download_file(url, staged[dest], name, on_progress=on_progress)
-        _move_into_place(staged, base)
-
-
-def _move_into_place(staged: dict[Path, Path], base: Path) -> None:
-    """Move each staged file to its destination, all or nothing.
-
-    A file already at a destination is first moved aside into a backup directory. If
-    any move fails, the files moved so far are taken out again and the originals
-    restored. The backup directory is deleted only once no original is left in it.
-    """
-    backup_dir = Path(tempfile.mkdtemp(dir=base, prefix=".download-backup-"))
-    moved: list[tuple[Path, Path | None]] = []
-    try:
-        for dest, staged_file in staged.items():
-            if dest.is_dir():
-                # Checked before the download too; this catches one created since.
-                raise IsADirectoryError(f"{dest} is a directory")
-            backup: Path | None = None
-            if dest.exists() or dest.is_symlink():
-                backup = backup_dir / dest.relative_to(base)
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                dest.replace(backup)
-            moved.append((dest, backup))
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            staged_file.replace(dest)
-    except OSError as e:
-        unrestored: list[Path] = []
-        for dest, backup in reversed(moved):
-            try:
-                dest.unlink(missing_ok=True)
-                if backup is not None:
-                    backup.replace(dest)
-            except OSError:
-                unrestored.append(dest)
-        if unrestored:
-            # Keep the backups: they may be the only copy of the user's files.
+        # Others may name another file or directory. Refused by their characters,
+        # whatever the filesystem: it need not report the same inode number for both
+        # names (sshfs numbers each name it is given), and the directory a name is in may
+        # not be one the download can list (see below for those it can).
+        if not all(_PORTABLE_NAME.fullmatch(part) for part in rel):
             raise WeightsDownloadError(
-                f"Failed to move the downloaded files into {base}: {e}. "
-                f"Could not restore {', '.join(str(d) for d in unrestored)}; "
-                f"the files they replaced are kept in {backup_dir}."
-            ) from e
-        shutil.rmtree(backup_dir, ignore_errors=True)
+                f"Cannot download {name!r}: names in a checkpoint may only use ASCII "
+                "letters, digits, '.', '_' and '-'. Others (such as ~, \\ or ¥) can stand "
+                "for other files and directories on some filesystems and SMB servers. The "
+                "checkpoint may be corrupted or malicious."
+            )
+        if any(part.endswith(".") or _WINDOWS_DEVICE.fullmatch(part) for part in rel):
+            raise WeightsDownloadError(
+                f"Cannot download {name!r}: names in a checkpoint cannot end in '.' or be "
+                "a Windows device name (CON, PRN, AUX, NUL, COM0-9 or LPT0-9, with or "
+                "without an extension), which Windows and SMB servers read as other names. "
+                "The checkpoint may be corrupted or malicious."
+            )
+        if rel in listed_as:
+            raise WeightsDownloadError(
+                f"Checkpoint lists {listed_as[rel]!r} and {name!r}, which are the same file. "
+                "The checkpoint may be corrupted."
+            )
+        listed_as[rel] = name
+        destinations[name] = rel
+
+    parents = {rel[:depth] for rel in destinations.values() for depth in range(1, len(rel))}
+    base_device = base.stat().st_dev if base.is_dir() else None
+    found_dirs: dict[tuple[str, ...], tuple[int, int]] = {}
+    found_files: set[tuple[str, ...]] = set()
+    listings: dict[tuple[str, ...], _Listing] = {}
+
+    def listing(rel: tuple[str, ...], *, again: bool = False) -> _Listing:
+        if again or rel not in listings:
+            directory = base.joinpath(*rel)
+            try:
+                numbered = _list_numbered(directory)
+            except OSError as e:
+                if rel not in listings:
+                    raise WeightsDownloadError(
+                        f"Cannot list {directory} to check the names in it ({e}); try again."
+                    ) from e
+                numbered = None
+            # Listed again, a directory that cannot be listed now keeps what it listed
+            # before: only one never listed is taken as one that cannot be.
+            if numbered is None and rel in listings:
+                return listings[rel]
+            staging: set[tuple[int, int]] = set()
+            for entry in numbered or ():
+                if _is_staging_name(entry):
+                    with contextlib.suppress(OSError):
+                        entry_stat = directory.joinpath(entry).stat(follow_symlinks=False)
+                        staging.add((entry_stat.st_dev, entry_stat.st_ino))
+            listings[rel] = (numbered, staging)
+        return listings[rel]
+
+    def lists(rel: tuple[str, ...], found: os.stat_result, *, again: bool = False) -> bool:
+        """Whether the directory holding the entry *rel* lists it as *found* (see
+        _lists_as), or cannot be listed."""
+        numbered = listing(rel[:-1], again=again)[0]
+        if numbered is None:
+            return True
+        directory = base.joinpath(*rel[:-1])
+        return _lists_as(
+            numbered,
+            rel[-1],
+            found,
+            lambda entry: directory.joinpath(entry).stat(follow_symlinks=False),
+        )
+
+    for name, rel in destinations.items():
+        if rel in parents:
+            raise WeightsDownloadError(
+                f"Checkpoint lists {name!r} both as a file and as a directory. "
+                "The checkpoint may be corrupted."
+            )
+        for depth in range(1, len(rel) + 1):
+            path = base.joinpath(*rel[:depth])
+            try:
+                found = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                break
+            # Listed afresh before refusing: the entry may have been made since.
+            if not lists(rel[:depth], found) and not lists(rel[:depth], found, again=True):
+                # Found, but its directory does not list it by that name: another name
+                # for one of the entries there, which a checkpoint must not reach by it
+                # (or one a network filesystem's cached listing does not show yet).
+                key = _as_read(rel[depth - 1])
+                spellings = [e for e in listing(rel[: depth - 1])[0] or () if _as_read(e) == key]
+                if spellings:
+                    raise WeightsDownloadError(
+                        f"Cannot download {name!r}: {path} exists, but its directory does not "
+                        f"list it under that name, only as {', '.join(map(repr, spellings))}, "
+                        "and does not show that this is the same file or directory (it lists "
+                        "another inode number for it, or none, and the name has the shape of "
+                        "an 8.3 name, which an SMB server may read as another, or another "
+                        "entry there looks the same). If it is, remove it or choose another "
+                        f"output directory, or rename it to {rel[depth - 1]!r} where the "
+                        "filesystem keeps the case of names (trying again helps only if it "
+                        "changed just before, as a network filesystem may show late). If "
+                        "not, the name finds another file or directory (an SMB mangled name, "
+                        "say), and the checkpoint may be corrupted or malicious."
+                    )
+                raise WeightsDownloadError(
+                    f"Cannot download {name!r}: {path} exists, but its directory does not "
+                    "list it under that name. Either it is another name for a file or "
+                    "directory there (an 8.3 short name or an SMB mangled name, say), and "
+                    "the checkpoint may be corrupted or malicious, or it was made after "
+                    "the directory was listed (by another process, or seen late through a "
+                    "network filesystem's cache): then try again."
+                )
+            if depth == len(rel):
+                if stat.S_ISDIR(found.st_mode):
+                    raise WeightsDownloadError(
+                        f"Cannot download {name!r}: {path} is a directory. "
+                        "Move it away or choose another output directory."
+                    )
+                found_files.add(rel)
+            elif _is_link(found):
+                raise WeightsDownloadError(
+                    f"Cannot download {name!r}: {path} is a symlink or junction, and files "
+                    "are not written through links inside the output directory. "
+                    "Replace it with a directory or choose another output directory."
+                )
+            elif not stat.S_ISDIR(found.st_mode):
+                raise WeightsDownloadError(
+                    f"Cannot download {name!r}: {path} is not a directory. "
+                    "Move it away or choose another output directory."
+                )
+            elif base_device is not None and found.st_dev != base_device:
+                raise WeightsDownloadError(
+                    f"Cannot download {name!r}: {path} is on a different filesystem from "
+                    f"{base}, where files are staged before they are moved into place. "
+                    "Choose an output directory without mount points inside it."
+                )
+            elif (found.st_dev, found.st_ino) in listing(rel[: depth - 1])[1]:
+                # Any other name the filesystem resolves to a staging directory, where it
+                # reports that directory's inode number for it and the directory it is in
+                # can be listed. (Such a name needs the staging directory's random digits.)
+                raise WeightsDownloadError(
+                    f"Cannot download {name!r}: {path} is a staging directory "
+                    f"({_STAGING_SHAPE}) under another name. The checkpoint may be "
+                    "corrupted or malicious."
+                )
+            else:
+                found_dirs[rel[:depth]] = (found.st_dev, found.st_ino)
+    return destinations, found_dirs, found_files
+
+
+def _lists_as(
+    listed: dict[str, int | None],
+    name: str,
+    found: os.stat_result,
+    lstat: Callable[[str], os.stat_result | None],
+    own: Container[str] = (),
+) -> bool:
+    """Whether a directory that lists *listed* (each name with the inode number it lists
+    it with) lists the entry it finds by *name*, *found*: under *name*; under a name a
+    filesystem may read as *name* (see _as_read), with *found*'s inode number; or, where
+    it lists no inode numbers, under the only such name, in another letter case, if
+    *name* does not have the shape of an 8.3 name (see _may_be_mangled) and either that
+    name finds the only entry listed there that agrees with *found* (see _same_entry),
+    or *name* reads as one of *own*. *lstat* stats a listed name without following a
+    symlink.
+
+    The last is for a FUSE filesystem that does not number the entries it lists and
+    numbers each name it is asked for afresh (smbnetfs): an SMB server set not to keep
+    the case of names (preserve case = no) lists them in its own case. Another name for
+    an entry there (an SMB mangled name) finds one listed under its own name, which
+    agrees with *found* as well, unless the server leaves that one out of its listings
+    (hide unwriteable files): it has the shape of an 8.3 name. *own* are the names (as
+    read) this download has moved its files to there: under another spelling of one, a
+    FUSE filesystem can still show the details of the entry it replaced.
+    """
+    key = _as_read(name)
+    spellings = {entry: number for entry, number in listed.items() if _as_read(entry) == key}
+    if name in spellings or (found.st_ino != _UNKNOWN_INO and found.st_ino in spellings.values()):
+        return True
+    if len(spellings) != 1 or _may_be_mangled(name):
+        return False
+    ((spelling, number),) = spellings.items()
+    if number != _UNKNOWN_INO or not spelling.isascii() or spelling.lower() != name.lower():
+        return False
+    if key in own:
+        return True
+    for entry in listed:
+        try:
+            other = lstat(entry)
+        except FileNotFoundError:
+            other = None  # Gone since it was listed: like nothing.
+        except OSError:
+            return False
+        if (other is not None and _same_entry(other, found)) != (entry == spelling):
+            return False
+    return True
+
+
+def _same_entry(a: os.stat_result, b: os.stat_result) -> bool:
+    """Whether *a* and *b* agree on mode, size, link count and times, as two names of one
+    file do. Two files can too: filesystems that list no inode numbers (sshfs, smbnetfs)
+    may report times in whole seconds, the change time as the modification time, which
+    whoever owns a file can set, and one link count for every file."""
+    return all(getattr(a, field) == getattr(b, field) for field in _ENTRY_FIELDS)
+
+
+def _may_be_mangled(name: str) -> bool:
+    """Whether *name* has the shape of an 8.3 name, as every name an SMB server makes up
+    for another, longer one and reads as that one has (mangling method = hash:
+    TRAIN_YE.TXT, NOTES-UH, or TRAINXYE.TXT where the mangling char is a letter): eight
+    characters at most before the last dot, and three at most after it."""
+    base, dot, extension = name.rpartition(".")
+    if not dot:
+        base, extension = name, ""
+    return 0 < len(base) <= 8 and len(extension) <= 3
+
+
+def _list_numbered(directory: Path | int) -> dict[str, int | None] | None:
+    """The names *directory* lists, each with the inode number it lists it with (None if
+    that cannot be had: Windows looks it up, and the entry can be gone by then); None if
+    it cannot be listed (reading it is not permitted, or it is gone).
+
+    *directory* is a path, or a descriptor of the directory, which is then listed through
+    a new descriptor of its own (as _Dir.listdir does). After any other error (an EIO
+    from a network filesystem, say), it is listed once more, and the error raised if it
+    fails again.
+    """
+    for attempt in range(2):
+        try:
+            if isinstance(directory, int):
+                fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory)
+                try:
+                    return _scan_numbered(fd)
+                finally:
+                    os.close(fd)
+            return _scan_numbered(directory)
+        except (PermissionError, FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError:
+            if attempt:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _scan_numbered(directory: Path | int) -> dict[str, int | None]:
+    numbered: dict[str, int | None] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                numbered[entry.name] = entry.inode()
+            except OSError:
+                numbered[entry.name] = None
+    return numbered
+
+
+def _is_staging_name(name: str) -> bool:
+    """Whether *name* is a staging directory's, as a filesystem may read it."""
+    return _STAGING_NAME.fullmatch(_as_read(name)) is not None
+
+
+def _as_read(name: str) -> str:
+    """*name* as a filesystem may read it: regardless of case, and as Windows reads it,
+    without trailing dots and spaces or an NTFS stream (name::$INDEX_ALLOCATION)."""
+    return name.split(":", 1)[0].rstrip(". ").lower()
+
+
+@contextlib.contextmanager
+def _held_open(
+    root: _Dir, dirs: Iterable[tuple[str, ...]], order: Sequence[tuple[str, ...]]
+) -> Iterator[dict[tuple[str, ...], _Dir]]:
+    """Keep the existing directories *dirs* under *root* open until the files are in place.
+
+    A filesystem that numbers a file afresh once it has forgotten it (sshfs, exfat-fuse)
+    does not forget one held open. So a directory that sat unused while the files
+    downloaded keeps the number it was checked with (see _Tree), which would otherwise
+    make it look replaced. Yields the descriptors by path. They are only held, never
+    used but to open the ones below them: _Tree takes them over and closes each once it
+    has opened and checked that directory itself.
+
+    They are opened in path order, the order the files are moved in (*order* lists the
+    directories files go into in that order), and only while _Tree would have room for
+    them: at each directory in *order*, for those on the way there and those held that
+    it has not reached yet, within _Tree.MAX_OPEN. So it never has to close one before it
+    gets there. Each takes a descriptor until then, which leaves fewer for the rest of
+    the download. So one that cannot be opened is left out with those below it, and none
+    is held if the process runs out of descriptors: holding them is a precaution, not
+    worth failing the download for.
+    """
+    # Where in *order* _Tree reaches each directory: at the first one at or below it.
+    # Directories in path order are reached in that order.
+    reached: dict[tuple[str, ...], int] = {}
+    for i, rel in enumerate(order):
+        for depth in range(1, len(rel) + 1):
+            reached.setdefault(rel[:depth], i)
+    # How many more _Tree has room for at each directory in *order*.
+    room = [_Tree.MAX_OPEN - len(rel) for rel in order]
+    held: dict[tuple[str, ...], _Dir] = {}
+    # The least room left at the directories in *order* before the next one to hold is
+    # reached: each held takes room at every directory before it is reached. In path
+    # order, _Tree reaches each no sooner than those before, so these are all of the
+    # directories before those it reaches, at which none held so far takes room yet.
+    least: float = float("inf")
+    seen = 0
+    try:
+        if root._fd is not None:
+            for rel in sorted(dirs):
+                *above, name = rel
+                parent = held.get(tuple(above)) if above else root
+                if parent is None:
+                    continue
+                until = reached[rel]
+                least = min([least, *room[seen:until]])
+                seen = max(seen, until)
+                if len(held) >= _Tree.MAX_OPEN or least < 1:
+                    break  # Nor is any after it, which _Tree reaches no sooner.
+                try:
+                    held[rel] = parent.subdir(name)
+                except OSError as e:
+                    if e.errno in (errno.EMFILE, errno.ENFILE):
+                        _close_all(held)
+                        break
+                    continue
+                least -= 1
+        yield held
+    finally:
+        _close_all(held)
+
+
+def _close_all(*directories: dict[tuple[str, ...], _Dir]) -> None:
+    """Close and forget the directories in each of *directories*, the rest too when
+    closing one is interrupted or fails. Each is taken out as it is closed, so that those
+    an interrupt between two of them leaves are closed by whoever else holds them."""
+    error: BaseException | None = None
+    for opened in directories:
+        while opened:
+            try:
+                opened.popitem()[1].close()
+            except BaseException as e:
+                error = error or e
+    if error is not None:
+        raise error
+
+
+def _is_link(found: os.stat_result) -> bool:
+    """Whether *found*, from a stat that did not follow links, is a symlink or junction.
+
+    Windows reports a directory junction as a plain directory, but follows it like a
+    symlink.
+    """
+    junction = getattr(found, "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+    return stat.S_ISLNK(found.st_mode) or junction
+
+
+def _warn_about_leftover_staging(root: _Dir) -> None:
+    """Point out what look like staging directories that downloads into *root* left.
+
+    Nothing is deleted: one may belong to a download still running, one left by a
+    download killed while moving files into place holds the originals it replaced, and
+    a name alone does not show that a download made the directory.
+    """
+    try:
+        leftovers = sorted(name for name in root.listdir() if _STAGING_NAME.fullmatch(name))
+    except OSError:
+        return
+    if leftovers:
+        logger.warning(
+            "%s holds %s, which look like the staging directories of interrupted "
+            "downloads (or of one still running). Check what they hold before deleting "
+            "them: files named backup-* are originals that a download replaced, and the "
+            "%s there says which file each one is. Trust them only if no other user can "
+            "write to %s or to the directory they are in.",
+            root.path,
+            ", ".join(leftovers),
+            _MANIFEST,
+            root.path,
+        )
+
+
+def _identity(found: os.stat_result | None) -> tuple[int, int] | None:
+    return None if found is None else (found.st_dev, found.st_ino)
+
+
+def _others_can_change(directory: _Dir) -> bool:
+    """Whether users other than the owner may add, remove or rename entries in *directory*.
+
+    For the staging directory, that is whether making it private did not take effect (a
+    filesystem with fixed modes). Where its mode cannot be read, they are taken to be
+    able to. With paths (Windows, where a directory's mode always allows writing), it is
+    not checked: there the identity checks only narrow races.
+    """
+    if directory._fd is None:
+        return False
+    try:
+        return bool(os.fstat(directory._fd).st_mode & 0o022)
+    except OSError:
+        return True
+
+
+def _default_acl(fd: int | None) -> bytes | None:
+    """The POSIX default ACL of the directory *fd*: b"" if it has none, None if unknown.
+
+    A new directory gets its parent's (Linux; other systems report None).
+    """
+    getxattr = getattr(os, "getxattr", None)
+    if fd is None or getxattr is None:
+        return None
+    try:
+        try:
+            return getxattr(fd, "system.posix_acl_default")
+        except OSError as e:
+            if e.errno != errno.EBADF:
+                raise
+            # An O_PATH descriptor (see _open_dir_fd) cannot be asked directly. Its
+            # /proc link leads to the directory it holds, not to a name that can change.
+            return getxattr(f"/proc/self/fd/{fd}", "system.posix_acl_default")
+    except OSError as e:
+        return b"" if e.errno == getattr(errno, "ENODATA", None) else None
+
+
+@contextlib.contextmanager
+def _named(path: Path, path2: Path | None = None) -> Iterator[None]:
+    """Put full paths in an OSError from a file operation.
+
+    One relative to a directory descriptor otherwise names only the entry, which does
+    not say which directory it is in. Path-mode operations, which get full paths
+    already, are wrapped too, so that both modes report errors the same way.
+    """
+    try:
+        yield
+    except OSError as e:
+        e.filename = str(path)
+        if path2 is not None:
+            e.filename2 = str(path2)
+        raise
+
+
+def _open_dir_fd(path: str | Path, flags: int, *, dir_fd: int | None = None, listable: bool) -> int:
+    """Open a directory descriptor for reading or, unless *listable*, for lookups only.
+
+    A directory that can be written and searched but not read (a drop box) cannot be
+    opened for reading. Where the OS has O_PATH (Linux), it is opened with that
+    instead: the descriptor still works for operations relative to it, but cannot be
+    listed or have its mode changed.
+    """
+    try:
+        return os.open(path, os.O_RDONLY | flags, dir_fd=dir_fd)
+    except PermissionError:
+        o_path = getattr(os, "O_PATH", None)
+        if listable or o_path is None:
+            raise
+        return os.open(path, o_path | flags, dir_fd=dir_fd)
+
+
+class _NotTheNewDirectory(WeightsDownloadError):
+    """The directory under a new staging directory's name is plainly someone else's."""
+
+
+class _Dir:
+    """A directory that files are created, moved and deleted relative to.
+
+    Where the OS supports it (Linux, macOS), this holds an open directory descriptor,
+    and no operation through it follows a symlink: a path component swapped for a
+    symlink after the download started makes the operation fail instead of reaching
+    outside the output directory. Elsewhere it holds a path, and refuses a symlinked
+    subdirectory or junction when it opens one, which narrows that race but cannot
+    close it.
+    """
+
+    def __init__(self, path: Path, fd: int | None, identity: tuple[int, int] | None):
+        self.path = path
+        self._fd = fd
+        # (st_dev, st_ino) of the directory when it was opened.
+        self._identity = identity
+        # The group every file created in it is given (see create_file): a setgid
+        # parent's, where files made in this directory do not get it, because the
+        # filesystem does not apply the setgid bit or another directory was put in
+        # place of this one (see _check_just_created).
+        self._group: int | None = None
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    @classmethod
+    def open(cls, path: Path) -> _Dir:
+        """Open *path* itself, following symlinks in it as the caller resolved them."""
+        if not _FD_OPS:
+            return cls(path, None, _identity(path.stat()))
+        fd = _open_dir_fd(path, os.O_DIRECTORY, listable=False)
+        return cls(path, fd, _identity(os.fstat(fd)))
+
+    def __enter__(self) -> _Dir:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        # Forgotten first: an interrupt then leaks it at most, and never closes a number
+        # that has since been reused for another file.
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def subdir(self, name: str, *, listable: bool = False) -> _Dir:
+        """Open the subdirectory *name* (for listing too, if *listable*)."""
+        if self._fd is not None:
+            with _named(self.path / name):
+                fd = _open_dir_fd(
+                    name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self._fd, listable=listable
+                )
+            return _Dir(self.path / name, fd, _identity(os.fstat(fd)))
+        path = self.path / name
+        found = path.stat(follow_symlinks=False)
+        if _is_link(found) or not stat.S_ISDIR(found.st_mode):
+            raise NotADirectoryError(f"{path} is not a directory")
+        return _Dir(path, None, _identity(found))
+
+    def new_staging_subdir(self) -> _Dir:
+        """Create a staging directory, private where the filesystem lets it be made so."""
+        name = f".{secrets.token_hex(8)}{_STAGING_SUFFIX}"
+        try:
+            self._mkdir(name, 0o700)
+            staging = self.subdir(name, listable=True)
+        except BaseException as e:
+            # After an interrupt, or with no descriptor left to open it, the directory
+            # under the name is taken to be the one just made. Any other error may come
+            # from one put in its place, which is left alone.
+            if not isinstance(e, OSError) or e.errno in (errno.EMFILE, errno.ENFILE):
+                with contextlib.suppress(OSError):
+                    self._rmdir(name)
+            raise
+        if staging._fd is not None:
+            try:
+                staging._check_just_created(self)
+                if _others_can_change(staging):
+                    self._check_as_open_as(staging)
+            except _NotTheNewDirectory:
+                staging.close()  # Left as it is.
+                raise
+            except BaseException:
+                try:
+                    self._rmdir_if_same(staging)
+                except OSError:
+                    logger.warning("Failed to remove the staging directory %s.", staging.path)
+                staging.close()
+                raise
+        return staging
+
+    def _check_as_open_as(self, staging: _Dir) -> None:
+        """Refuse *staging*, which others can change, unless they can change this directory.
+
+        Whoever can write to the staging directory can take, change or remove the
+        originals moved aside into it, from any directory the download writes to, and
+        the files about to replace them. That is accepted only where they can also
+        rename and remove entries in this directory, and so replace its files and the
+        directories that hold them anyway: it is not sticky, and each class of users
+        that may write to the staging directory may write to this one too, unless it
+        may not search this one, and so cannot reach the staging directory. A user is
+        judged by the first class they are in (owner, group, others), so where the two
+        directories have different groups, a user who may write to the staging directory
+        can be in either this one's group or others. Only the mode bits are compared:
+        where a filesystem that keeps modes fixed still applies ACL entries, the group
+        bits are the ACL's mask, and named entries are not taken into account.
+        """
+        assert self._fd is not None and staging._fd is not None
+        found, staging_found = os.fstat(self._fd), os.fstat(staging._fd)
+        same_group = found.st_gid == staging_found.st_gid
+        # This directory's classes that a user who may write to staging can be in, as
+        # write bits, of those that may search it.
+        writers = staging_found.st_mode & 0o022 if same_group else 0o022
+        needed = writers & (found.st_mode & 0o011) << 1
+        if not needed or (not found.st_mode & stat.S_ISVTX and found.st_mode & needed == needed):
+            return
         raise WeightsDownloadError(
-            f"Failed to move the downloaded files into {base}: {e}. "
-            "Files already there were restored."
-        ) from e
-    shutil.rmtree(backup_dir, ignore_errors=True)
+            f"Cannot stage the download in {self.path}: the filesystem does not let the "
+            f"staging directory {staging.path} be made private (it stays "
+            f"{stat.S_IMODE(staging_found.st_mode):04o}, group {staging_found.st_gid}), so "
+            f"others who can reach it could change the files moved through it, which "
+            f"{self.path} ({stat.S_IMODE(found.st_mode):04o}, group {found.st_gid}) does not "
+            "let them replace. Choose an output directory that only you can enter, or one "
+            "on a filesystem that keeps the modes it is given."
+        )
+
+    def is_new_in(self, parent: _Dir, owner: int | None = None) -> bool:
+        """Whether this directory, opened by name in *parent*, can be one just made there.
+
+        It must still be in *parent*, have the default ACL a new directory there gets,
+        be setgid only as one made there would be, be empty, and have *owner* if given.
+        Needs a descriptor.
+        """
+        assert self._fd is not None and parent._fd is not None
+        acl, parent_acl = _default_acl(self._fd), _default_acl(parent._fd)
+        found, parent_found = os.fstat(self._fd), os.fstat(parent._fd)
+        # Files made in a setgid directory get its group, so another group's would
+        # decide who can read them. A new one is setgid only in a setgid parent, whose
+        # group it then has.
+        setgid_as_new = not found.st_mode & stat.S_ISGID or (
+            bool(parent_found.st_mode & stat.S_ISGID) and found.st_gid == parent_found.st_gid
+        )
+        with _named(self.path / ".."):
+            above = _identity(os.stat("..", dir_fd=self._fd))
+        return (
+            above == parent._identity
+            and (acl is None or parent_acl is None or acl == parent_acl)
+            and setgid_as_new
+            and (owner is None or found.st_uid == owner)
+            and not self.listdir()
+        )
+
+    def _check_just_created(self, parent: _Dir) -> None:
+        """Check that this is the directory just made in *parent*, not one put in its place.
+
+        Opening it looked its name up again, so someone who can write to *parent* could
+        have renamed another directory there in between. One that plainly is not the
+        new one is refused without changing it. Otherwise it is made private if it is
+        not already, so that from then on nobody else can add, rename or remove entries
+        in it, or move it to another directory (that needs write permission on the
+        directory itself), and checked again. Then a file created in it must get its
+        owner: owners are compared with such a file, not with the current uid, because
+        a filesystem may map them (NFS root squashing, for one). In a setgid *parent*,
+        the downloaded files get its group, as files made there do wherever the setgid
+        bit is applied. Where files made in this directory do not get it (fuse-overlayfs
+        gives new directories neither the setgid bit nor the group, even for root, and
+        gives a user other than root their own group even for files made directly in
+        *parent*; or another directory was put in place of this one), they are given it
+        (see create_file), and if the current user may not, the directory is refused.
+        The mode change may not take effect where a filesystem has fixed modes; it is
+        undone if the directory turns out not to be the new one, except for a setgid
+        bit that the system cleared because the current user is not in its group.
+        """
+        assert self._fd is not None and parent._fd is not None
+        mode = stat.S_IMODE(os.fstat(self._fd).st_mode)
+        refused: PermissionError | None = None
+        try:
+            new = self.is_new_in(parent)
+        except PermissionError as e:
+            new, refused = False, e
+        changed = ok = False
+        # Refused for anything but the probe's owner, it is plainly not the new one.
+        error: type[WeightsDownloadError] = _NotTheNewDirectory
+        message = (
+            f"The staging directory {self.path} was replaced before it could be used: "
+            f"another user or process is changing {parent.path}."
+        )
+        try:
+            if new:
+                if mode & 0o077:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(self._fd, mode & ~0o077)
+                        changed = True
+                    cleared = not os.fstat(self._fd).st_mode & stat.S_ISGID
+                    if changed and mode & stat.S_ISGID and cleared:
+                        # The system cleared it: the current user is not in the group.
+                        # This one is private now, and is removed.
+                        changed = False
+                        raise WeightsDownloadError(
+                            f"Cannot make the staging directory {self.path} private: "
+                            f"{parent.path} is setgid and the current user is not in its "
+                            "group, so making it private clears its setgid bit, and the "
+                            "downloaded files would not get that group."
+                        )
+                if self.is_new_in(parent):
+                    parent_found = os.fstat(parent._fd)
+                    setgid = bool(parent_found.st_mode & stat.S_ISGID)
+                    given: int | None = None
+                    try:
+                        with self.create_file("probe") as probe:
+                            created = os.fstat(probe.fileno())
+                            if setgid and created.st_gid != parent_found.st_gid:
+                                with contextlib.suppress(OSError):
+                                    os.fchown(probe.fileno(), -1, parent_found.st_gid)
+                                    created = os.fstat(probe.fileno())
+                                    given = parent_found.st_gid
+                        self._unlink_closed("probe")
+                    except FileExistsError:
+                        raise  # Not this one's.
+                    except BaseException:
+                        # So that the directory can be removed, also after an interrupt
+                        # that came once the file was created.
+                        with contextlib.suppress(OSError):
+                            self.unlink("probe")
+                        raise
+                    if not setgid or created.st_gid == parent_found.st_gid:
+                        error = WeightsDownloadError
+                        ok = created.st_uid == os.fstat(self._fd).st_uid
+                        if ok:
+                            self._group = given
+                    else:
+                        message = (
+                            f"Files created in the staging directory {self.path} do not get "
+                            f"the group of {parent.path}, which is setgid, and the current "
+                            "user cannot give it to them: the filesystem does not apply the "
+                            "setgid bit for this user, or another user or process put this "
+                            "directory in place of the new one. It was left in place."
+                        )
+        finally:
+            if changed and not ok:
+                with contextlib.suppress(OSError):
+                    os.fchmod(self._fd, mode)
+        if refused is not None:
+            raise error(
+                f"Cannot check the staging directory {self.path} ({refused.strerror}), so it "
+                f"was left in place: another user or process may be changing {parent.path}, "
+                "or a default ACL there gives new directories no search permission."
+            ) from refused
+        if not ok:
+            raise error(message)
+
+    def remove_staging(
+        self, staging: _Dir, *, keep_backups: bool, backups: Iterable[str] = ()
+    ) -> None:
+        """Delete *staging*, a subdirectory of this one opened with new_staging_subdir.
+
+        Only what the download put there is deleted (staged files, the files or
+        symlinks moved aside, and the manifest, last), then the directory itself:
+        nothing is deleted recursively. If *keep_backups* and it holds files moved
+        aside (listed, or found under one of the names *backups*, those of the files a
+        failed move could not put back: an SMB server can leave a file out of its
+        listings), nothing is deleted.
+        With directory descriptors, the files are deleted through the staging
+        directory's own; with paths, nothing is deleted if another directory has taken
+        its name.
+        """
+        if staging._fd is None and not self._holds(staging):
+            logger.warning("%s was replaced during the download; leaving it.", staging.path)
+            return
+        # One listing decides what is kept and what is deleted.
+        # In any case: an SMB server set not to keep the case of names stores its own.
+        entries = staging.listdir()
+        if keep_backups and (
+            any(entry.lower().startswith("backup-") for entry in entries)
+            or any(_exists(staging, backup) for backup in backups)
+        ):
+            return
+        # The manifest goes last: until then, it says what the rest is.
+        for entry in sorted(entries, key=lambda entry: entry.lower() == _MANIFEST):
+            found = staging.lstat(entry) if _is_staged_entry(entry.lower()) else None
+            if found is not None and not stat.S_ISDIR(found.st_mode):
+                staging.unlink(entry)
+        self._rmdir_if_same(staging)
+
+    def _unlink_closed(self, name: str) -> None:
+        """Delete *name*, a file just closed: through an SMB client that closes it in the
+        background (smbnetfs), it can still be open on the server for a moment, which
+        then refuses to delete it (EBUSY)."""
+        for attempt in range(20):
+            try:
+                self.unlink(name)
+                return
+            except OSError as e:
+                if e.errno != errno.EBUSY or attempt == 19:
+                    raise
+                time.sleep(0.05)
+
+    def _holds(self, sub: _Dir) -> bool:
+        """Whether *sub* is still the directory under its name here."""
+        return sub._identity is not None and _identity(self.lstat(sub.name)) == sub._identity
+
+    def _rmdir_if_same(self, sub: _Dir) -> None:
+        """Remove the subdirectory *sub* if it is still the one under its name, and empty."""
+        if self._holds(sub):
+            self._rmdir(sub.name)
+
+    def _rmdir(self, name: str) -> None:
+        # Fails, and so deletes nothing, unless the directory is empty.
+        with _named(self.path / name):
+            if self._fd is not None:
+                os.rmdir(name, dir_fd=self._fd)
+            else:
+                (self.path / name).rmdir()
+
+    def listdir(self) -> list[str]:
+        if self._fd is None:
+            return os.listdir(self.path)
+        # Through a descriptor of its own: btrfs lists a directory as it was when the
+        # descriptor was opened or last rewound, and os.listdir rewinds only after.
+        fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=self._fd)
+        try:
+            return os.listdir(fd)
+        finally:
+            os.close(fd)
+
+    def lists(
+        self, name: str, found: os.stat_result, *, existed: bool, own: Container[str] = ()
+    ) -> bool:
+        """Whether this directory, listed afresh as listdir does, lists the entry *name*
+        finds, *found* (see _lists_as, which *own* is passed to). If it cannot be listed
+        (see _list_numbered), whether an entry was there under *name* when the
+        destinations were checked (*existed*), as a directory that cannot be listed is
+        not checked then; False if listing it fails."""
+        try:
+            numbered = _list_numbered(self.path if self._fd is None else self._fd)
+        except OSError:
+            return False
+        if numbered is None:
+            return existed
+        return _lists_as(numbered, name, found, self.lstat, own)
+
+    def lstat(self, name: str) -> os.stat_result | None:
+        """Stat *name* without following a symlink; None if it does not exist."""
+        try:
+            with _named(self.path / name):
+                if self._fd is not None:
+                    return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+                return (self.path / name).lstat()
+        except FileNotFoundError:
+            return None
+
+    def create_file(self, name: str) -> IO[bytes]:
+        """Create *name*, which must not exist yet, for writing.
+
+        Where this directory has a group to give its files, the new file is given it
+        before anything is written to it; if that fails, the file is closed (and left
+        for the caller to remove) and the error raised.
+        """
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        with _named(self.path / name):
+            if self._fd is not None:
+                fd = os.open(name, flags | os.O_NOFOLLOW, 0o666, dir_fd=self._fd)
+            else:
+                fd = os.open(self.path / name, flags, 0o666)
+            if self._group is not None:
+                try:
+                    # Before anything is written to it.
+                    os.fchown(fd, -1, self._group)
+                except BaseException:
+                    os.close(fd)
+                    raise
+        return os.fdopen(fd, "wb")
+
+    def unlink(self, name: str) -> None:
+        with _named(self.path / name):
+            if self._fd is not None:
+                os.unlink(name, dir_fd=self._fd)
+            else:
+                (self.path / name).unlink()
+
+    def move(self, name: str, dst: _Dir, dst_name: str) -> None:
+        """Move *name* to *dst_name* in *dst*, replacing a file or symlink (not following it)."""
+        with _named(self.path / name, dst.path / dst_name):
+            if self._fd is not None and dst._fd is not None:
+                os.rename(name, dst_name, src_dir_fd=self._fd, dst_dir_fd=dst._fd)
+            else:
+                os.replace(self.path / name, dst.path / dst_name)
+
+    def _mkdir(self, name: str, mode: int) -> None:
+        with _named(self.path / name):
+            if self._fd is not None:
+                os.mkdir(name, mode, dir_fd=self._fd)
+            else:
+                (self.path / name).mkdir(mode)
+
+
+def _is_staged_entry(name: str) -> bool:
+    return name == _MANIFEST or _STAGED_ENTRY.fullmatch(name) is not None
+
+
+class _NamesCollide(FileExistsError):
+    """A name of the checkpoint finds what the download has just moved or made for
+    another of its names, one that differs only in case: the filesystem does not keep
+    them apart. Trying again cannot help, and no other process need be moving files in.
+    """
+
+
+class _Tree:
+    """The directories under the output directory that files are moved into.
+
+    Each is opened through its parent, one level at a time, and checked: one that
+    existed when the destinations were checked must still be that directory, and one
+    that did not is created and must be the new one (also when opened again later).
+    Only a few are kept open at a time, so that a checkpoint with many directories does
+    not use up the process's file descriptors. Those still held open by _held_open
+    (*held*, which this takes over) count too, but are never closed to make room: few
+    enough are held that they and the directories on the way to each one fit. Those it
+    opens are kept in *opened*: like *held*, it belongs to the caller, who closes what
+    an interrupt leaves in either.
+    """
+
+    MAX_OPEN = 32
+
+    def __init__(
+        self,
+        root: _Dir,
+        staging: _Dir,
+        known: dict[tuple[str, ...], tuple[int, int]],
+        held: dict[tuple[str, ...], _Dir] | None = None,
+        opened: dict[tuple[str, ...], _Dir] | None = None,
+    ) -> None:
+        self._root = root
+        self._staging = staging
+        self._known = dict(known)
+        # Those it has made, with the identity each had once made (None if it could not
+        # be read).
+        self._made: dict[tuple[str, ...], tuple[int, int] | None] = {}
+        # The names (as read) that files have been moved to in each directory (by
+        # _move_all).
+        self.moved_to: dict[tuple[str, ...], set[str]] = {}
+        self._held = {} if held is None else held
+        # Least recently used first.
+        self._open = {} if opened is None else opened
+
+    def get(self, rel: tuple[str, ...], *, create: bool = False) -> _Dir:
+        """The directory *rel* under the root; created (with its parents) if *create*."""
+        # From the deepest directory on the way that is open, one level at a time (in a
+        # loop: a checkpoint can list a path deeper than Python's recursion limit).
+        start = len(rel)
+        while start and rel[:start] not in self._open:
+            start -= 1
+        directory = self._used(rel[:start]) if start else self._root
+        for depth in range(start + 1, len(rel) + 1):
+            self._open[rel[:depth]] = self._open_checked(directory, rel[:depth], create)
+            held = self._held.pop(rel[:depth], None)
+            if held is not None:
+                held.close()  # Open here now, the directory is held by this.
+            directory = self._used(rel[:depth])
+        return directory
+
+    def _used(self, rel: tuple[str, ...]) -> _Dir:
+        """Mark the open directory *rel* most recently used; close the least if too many."""
+        directory = self._open[rel] = self._open.pop(rel)
+        # Never closes *rel* or a directory above it, nor one still held open.
+        while len(self._open) + len(self._held) > self.MAX_OPEN:
+            unused = next((other for other in self._open if other != rel[: len(other)]), None)
+            if unused is None:
+                break
+            self._open.pop(unused).close()
+        return directory
+
+    def _open_checked(self, parent: _Dir, rel: tuple[str, ...], create: bool) -> _Dir:
+        name = rel[-1]
+        expected = self._known.get(rel)
+        if expected is None:
+            if not create:
+                raise FileNotFoundError(errno.ENOENT, "No such directory", str(parent.path / name))
+            try:
+                parent._mkdir(name, 0o777)
+            except FileExistsError as e:
+                raise self._made_already(parent, rel) from e
+            self._made[rel] = None
+            # Read before it is opened, which can fail, so that remove_made knows it.
+            with contextlib.suppress(OSError):
+                self._made[rel] = _identity(parent.lstat(name))
+        try:
+            directory = parent.subdir(name)
+        except FileNotFoundError as e:
+            # Gone since the destinations were checked, or since it was made: removed by
+            # another download of the checkpoint, say, that has failed.
+            raise FileNotFoundError(
+                errno.ENOENT,
+                "Removed by another process while the download ran; try again",
+                str(parent.path / name),
+            ) from e
+        try:
+            if expected is None:
+                # Its owner is compared with the staging directory's, which the download
+                # also made and checked.
+                owner = None if self._staging._fd is None else os.fstat(self._staging._fd).st_uid
+                same = directory._fd is None or directory.is_new_in(parent, owner)
+                if same:
+                    assert directory._identity is not None
+                    self._known[rel] = directory._identity
+            else:
+                same = directory._identity == expected
+        except BaseException:
+            directory.close()
+            raise
+        if not same:
+            directory.close()
+            raise OSError(
+                f"{directory.path} was replaced while the download ran "
+                "(or the filesystem renumbered it; try again)"
+            )
+        return directory
+
+    def check_unmade(self, rel: tuple[str, ...]) -> None:
+        """Fail if the first directory on the way to *rel* that did not exist when the
+        destinations were checked, which the move is to make, exists now: another
+        process has made it since (another download of the checkpoint, say, that has
+        taken its turn first). Called before anything is moved, so that the download
+        then fails with nothing to undo, and leaves no copy of the checkpoint behind."""
+        for depth in range(1, len(rel) + 1):
+            if rel[:depth] not in self._known:
+                parent, name = self.get(rel[: depth - 1]), rel[depth - 1]
+                if parent.lstat(name) is not None:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        "Created by another process while the download ran; try again",
+                        str(parent.path / name),
+                    )
+                return
+
+    def _made_already(self, parent: _Dir, rel: tuple[str, ...]) -> FileExistsError:
+        """The error for the directory *rel*, found made when it was to be made in
+        *parent*: by another process, unless it is the checkpoint's own (see case_pair)."""
+        return self.case_pair(parent, rel) or FileExistsError(
+            errno.EEXIST,
+            "Created by another process while the download ran; try again",
+            str(parent.path / rel[-1]),
+        )
+
+    def case_pair(
+        self, parent: _Dir, rel: tuple[str, ...], *, moved: bool = True
+    ) -> _NamesCollide | None:
+        """The error for *rel*, whose name finds an entry in *parent*, if this download
+        has just made a directory (or, if *moved*, moved a file) there by a name that
+        differs only in case, and *parent*, listed afresh, lists only one entry by either
+        name: the filesystem does not keep them apart. It may list that one as this
+        download named it (exFAT) or in a case of its own, even as *rel* names it (an SMB
+        share with "preserve case = no", lowntfs-3g with ignore_case). A filesystem that
+        keeps case apart lists both."""
+        key = _as_read(rel[-1])
+        made = sorted(
+            other[-1]
+            for other in self._made
+            if other[:-1] == rel[:-1] and _as_read(other[-1]) == key
+        )
+        if made or (moved and key in self.moved_to.get(rel[:-1], ())):
+            try:
+                listed = [entry for entry in parent.listdir() if _as_read(entry) == key]
+            except OSError:
+                listed = []
+            if len(listed) == 1:
+                (entry,) = listed
+                if entry in made:
+                    what = f"lists it only as {entry!r}, which this download has just made"
+                elif made:
+                    what = (
+                        f"lists only {entry!r} for it and {', '.join(map(repr, made))}, which "
+                        "this download has just made"
+                    )
+                else:
+                    what = (
+                        f"lists only {entry!r} for it and another file of the checkpoint, "
+                        "which this download has just moved there"
+                    )
+                if made:
+                    what += " for another directory of the checkpoint"
+                return _NamesCollide(
+                    errno.EEXIST,
+                    f"Its directory {what}: the checkpoint has names that differ only in "
+                    "case, which this filesystem does not keep apart",
+                    str(parent.path / rel[-1]),
+                )
+        return None
+
+    def remove_made(self) -> None:
+        """Remove the directories this download has made that are still the ones it made,
+        and empty, deepest first: once the move is undone, nothing of it is left."""
+        for rel, made in sorted(self._made.items(), key=lambda item: len(item[0]), reverse=True):
+            with contextlib.suppress(OSError):
+                directory = self._open.pop(rel, None)
+                if directory is not None:
+                    directory.close()
+                parent = self.get(rel[:-1])
+                if _identity(parent.lstat(rel[-1])) == self._known.get(rel, made):
+                    parent._rmdir(rel[-1])
+
+    def close(self) -> None:
+        _close_all(self._open, self._held)
+
+
+@dataclass
+class _Staged:
+    rel: tuple[str, ...]
+    # Name in staging, the name its destination's original is moved aside to, and
+    # (st_dev, st_ino) of the file created under the first.
+    name: str
+    backup: str
+    # Whether a file was at its destination when the destinations were checked.
+    existed: bool = False
+    identity: tuple[int, int] | None = None
+
+
+@dataclass
+class _Placement:
+    rel: tuple[str, ...]
+    # Whether a file was at its destination when the destinations were checked.
+    existed: bool = False
+    # Name in staging that the file already at the destination was moved aside to.
+    backup: str | None = None
+    # Whether the new file was moved to the destination, and its (st_dev, st_ino) there.
+    moved_in: bool = False
+    installed: tuple[int, int] | None = None
+    # Whether the rollback left the new file in place on purpose (see _roll_back).
+    left_in_place: bool = False
+
+
+def _write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
+    """Say which checkpoint file each staged file and backup is, for recovery by hand."""
+    entries: dict[str, str] = {}
+    for file in staged:
+        entries[file.name] = entries[file.backup] = "/".join(file.rel)
+    with staging.create_file(_MANIFEST) as f:
+        # Readable UTF-8. A name that is not valid UTF-8 holds lone surrogates, which
+        # become \udcXX escapes, so the file is still JSON that reads back the same.
+        f.write(
+            json.dumps(entries, indent=1, ensure_ascii=False).encode("utf-8", "backslashreplace")
+        )
+
+
+def _move_into_place(
+    root: _Dir,
+    staging: _Dir,
+    staged: list[_Staged],
+    known_dirs: dict[tuple[str, ...], tuple[int, int]],
+    held: dict[tuple[str, ...], _Dir] | None = None,
+    opened: dict[tuple[str, ...], _Dir] | None = None,
+    kept: list[str] | None = None,
+) -> None:
+    """Move each staged file to its destination under *root*, all or nothing.
+
+    A file already at a destination is first moved aside into *staging*; one that its
+    directory, listed just before, does not list under that name (see _Dir.lists), or
+    an entry the name still finds once it is aside, makes the move fail. If any move
+    fails, or the process is interrupted, the files moved in so far are taken out
+    again and the originals restored; any that cannot be are left in *staging*.
+    *known_dirs* holds the identities of the directories that existed when the
+    destinations were checked, and *held* those of them held open (see _held_open).
+    The directories opened on the way are kept in *opened* (see _Tree), and the names
+    in *staging* of originals left there in *kept*. Downloads into *root* on this
+    machine move their files in one after another (see _one_move_at_a_time).
+    """
+    with _one_move_at_a_time(root):
+        tree = _Tree(root, staging, known_dirs, held, opened)
+        _move_all(root, staging, staged, tree, [] if kept is None else kept)
+
+
+@contextlib.contextmanager
+def _one_move_at_a_time(root: _Dir) -> Iterator[None]:
+    """Hold an exclusive lock (flock) on *root*'s descriptor while files are moved in.
+
+    Moving files in at the same time, downloads of a checkpoint into one directory can
+    each find a file another has just moved in where they moved the one there aside,
+    and fail. Taking turns, they do not. A download waits for the others for
+    _MOVE_WAIT_SECONDS at most (one may hang, or another user hold the lock), and goes
+    ahead without the lock where it cannot be taken: with paths (Windows), with a
+    descriptor for lookups only (see _open_dir_fd), or on a filesystem without such
+    locks. Downloads on other machines (into a shared filesystem) need not take turns.
+    """
+    fd = root._fd
+    locked = False
+    if sys.platform != "win32" and fd is not None:
+        deadline = time.monotonic() + _MOVE_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "Another process has been moving files into %s for %d seconds; "
+                        "moving these in regardless.",
+                        root.path,
+                        _MOVE_WAIT_SECONDS,
+                    )
+                    break
+                time.sleep(0.05)
+            except OSError:
+                break
+    try:
+        yield
+    finally:
+        if sys.platform != "win32" and locked and fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _move_all(
+    root: _Dir, staging: _Dir, staged: list[_Staged], tree: _Tree, kept: list[str]
+) -> None:
+    """Move *staged* into place under *root* through *tree* (see _move_into_place)."""
+    placements: list[_Placement] = []
+    moved_to = tree.moved_to
+    # Where staging could not be made private, others can add entries there. They can
+    # then replace the files in *root* as well (see _check_as_open_as), and what they
+    # put in staging is not told apart from this download's files, except by the
+    # lookups below, which do not take an entry of theirs for one of this download's.
+    shared = _others_can_change(staging)
+    try:
+        try:
+            for rel in sorted({file.rel[:-1] for file in staged}):
+                tree.check_unmade(rel)
+            for file in staged:
+                parent, name = tree.get(file.rel[:-1], create=True), file.rel[-1]
+                found = parent.lstat(name)
+                if found is not None and stat.S_ISDIR(found.st_mode):
+                    # Checked before the download too; this catches one created since, or
+                    # one this download has made for a name that differs only in case.
+                    raise tree.case_pair(parent, file.rel, moved=False) or IsADirectoryError(
+                        f"{parent.path / name} is a directory"
+                    )
+                own = moved_to.get(file.rel[:-1], set())
+                if found is not None and not parent.lists(
+                    name, found, existed=file.existed, own=own
+                ):
+                    # Not listed under that name: another entry the filesystem now reads
+                    # the name as (see below), made, or left as the only one, since the
+                    # destinations were checked. One listed under it, by another download
+                    # of the checkpoint or this one (under another spelling a filesystem
+                    # that ignores case reads the same, see _lists_as), is replaced like
+                    # any other.
+                    key = _as_read(name)
+                    try:
+                        spellings = [
+                            entry
+                            for entry in parent.listdir()
+                            if _as_read(entry) == key and entry != name
+                        ]
+                    except OSError:
+                        spellings = []
+                    case_pair = bool(spellings) and key in own
+                    raise (_NamesCollide if case_pair else FileExistsError)(
+                        f"{parent.path / name} "
+                        + (
+                            "was there when the download started, but its directory no "
+                            "longer lists it under that name"
+                            if file.existed
+                            else "was not there when the download started, and its "
+                            "directory does not list it under that name"
+                        )
+                        + (
+                            # Trying again cannot help: the checkpoint has another file
+                            # by a name this filesystem reads the same.
+                            f", only as {', '.join(map(repr, spellings))}, where this "
+                            "download has just moved another file of the checkpoint: the "
+                            "checkpoint has names that differ only in case, which this "
+                            "filesystem does not keep apart"
+                            if case_pair
+                            # Nor where the filesystem does not keep the case of names
+                            # and the name is never matched by case alone (see
+                            # _lists_as), if another download made it.
+                            else f", only as {', '.join(map(repr, spellings))}, which does "
+                            "not show that it is the same file. If another download of "
+                            "the checkpoint moved its file there, on a filesystem that "
+                            "does not keep the case of names, download into an empty "
+                            "directory, one download at a time; otherwise, try again"
+                            if spellings
+                            else "; try again"
+                        )
+                    )
+                placement = _Placement(file.rel, file.existed)
+                placements.append(placement)
+                moved_aside = rename_failed = False
+                try:
+                    parent.move(name, staging, file.backup)
+                    moved_aside = True
+                except OSError as e:
+                    rename_failed = True
+                    if staging._fd is not None and found is not None and e.errno != errno.EXDEV:
+                        # A network filesystem can report a failure for a rename that
+                        # took effect, but not EXDEV, which says that the original is on
+                        # another filesystem than staging. An entry of the original's
+                        # type under the backup name is the original, even if it was
+                        # given a new inode number (sshfs numbers a name it did not see
+                        # renamed afresh): only this download adds entries to staging,
+                        # or where others can, theirs have another owner. If it cannot be
+                        # looked up, the failure is taken at its word, as it is with
+                        # paths (Windows), where a name in staging may not be this one's.
+                        with contextlib.suppress(OSError):
+                            aside = staging.lstat(file.backup)
+                            moved_aside = (
+                                aside is not None
+                                and stat.S_IFMT(aside.st_mode) == stat.S_IFMT(found.st_mode)
+                                and (not shared or aside.st_uid == found.st_uid)
+                            )
+                    if not isinstance(e, FileNotFoundError):
+                        raise
+                    # Nothing there to keep (or staging is gone, and the move below fails).
+                finally:
+                    # Once the rename has returned, the original is in staging. When
+                    # interrupted around it, it is if staging holds it, or cannot say.
+                    if moved_aside or (not rename_failed and _exists(staging, file.backup)):
+                        placement.backup = file.backup
+                moved = staging.lstat(file.backup) if moved_aside else None
+                if moved is not None and stat.S_ISDIR(moved.st_mode):
+                    # A directory took the file's place after the check above; rolling
+                    # back moves it back.
+                    raise IsADirectoryError(f"{parent.path / name} is a directory")
+                if parent.lstat(name) is not None:
+                    # The name finds an entry though the one there, if any, is aside: one
+                    # made since, or one the filesystem reads the name as now that no entry
+                    # has it (an SMB server with "mangling method = hash" reads a mangled
+                    # name as the long name it stands for). Moving the file in would
+                    # replace it.
+                    raise FileExistsError(
+                        f"{parent.path / name} finds another file or directory once the one "
+                        "there, if any, is moved aside (one the filesystem also reads that "
+                        "name as, or one made since)"
+                    )
+                # With paths, another directory can have taken staging's name. With a
+                # descriptor, staging is the same directory, and a filesystem that
+                # numbers files afresh once it has forgotten them (sshfs) can have
+                # given the staged file a new number: it is taken as it is now, so that
+                # an interrupted move below still recognizes it.
+                staged_now: os.stat_result | None = None
+                if staging._fd is None:
+                    if _identity(staging.lstat(file.name)) != file.identity:
+                        raise FileNotFoundError(
+                            f"{staging.path / file.name}, the staged copy of "
+                            f"{'/'.join(file.rel)}, was removed or replaced (or the "
+                            "filesystem renumbered it; try again)"
+                        )
+                else:
+                    with contextlib.suppress(OSError):
+                        staged_now = staging.lstat(file.name)
+                        file.identity = _identity(staged_now) or file.identity
+                try:
+                    staging.move(file.name, parent, name)
+                    placement.moved_in = True
+                    own.add(_as_read(name))
+                    moved_to[file.rel[:-1]] = own
+                except OSError:
+                    # As when the original was moved aside, the rename may have taken
+                    # effect though it reported a failure, and the file have been given
+                    # a new number. It did if staging, listed afresh, no longer holds
+                    # the staged file and the destination holds an entry of its type and
+                    # owner. With paths, the failure is taken at its word.
+                    if staged_now is not None:
+                        with contextlib.suppress(OSError):
+                            if file.name not in staging.listdir():
+                                now = parent.lstat(name)
+                                placement.moved_in = (
+                                    now is not None
+                                    and stat.S_IFMT(now.st_mode) == stat.S_IFMT(staged_now.st_mode)
+                                    and now.st_uid == staged_now.st_uid
+                                )
+                    raise
+                finally:
+                    # A file's identity can change as it moves to another directory
+                    # (FAT on Windows), so once the rename has taken effect, the file
+                    # there is the new one; when interrupted, it is if it is the same
+                    # file.
+                    there = _identity(parent.lstat(name))
+                    if placement.moved_in or there == file.identity:
+                        placement.installed = there
+        except BaseException as e:
+            # An entry where a file goes that this download did not expect (see the
+            # checks above), or a directory made where it was to make one: another
+            # process may be moving files in too, as another download of the checkpoint
+            # does, and rely on the files this one has moved in (see _roll_back). Not
+            # one this download moved or made for another name of the checkpoint.
+            others = isinstance(e, FileExistsError) and not isinstance(e, _NamesCollide)
+            failed = _roll_back(tree, staging, placements, others)
+            kept.extend(p.backup for p in failed if p.backup is not None)
+            unrestored = _describe(staging, failed)
+            interrupted = not isinstance(e, OSError)
+            try:
+                # Last, so that an interrupt here still leaves the originals in kept.
+                if not others:
+                    tree.remove_made()
+            except BaseException:
+                interrupted = True
+                raise
+            finally:
+                # Where no error raised below names them, say where the originals are.
+                if interrupted and unrestored:
+                    logger.warning(
+                        "Interrupted while moving files into %s; %s.", root.path, unrestored
+                    )
+            if interrupted:
+                raise
+            outcome = (
+                f"The move was not entirely undone: {unrestored}."
+                if unrestored
+                else "Files already there were restored."
+            )
+            raise WeightsDownloadError(
+                f"Failed to move the downloaded files into {root.path}: {e}. {outcome}"
+            ) from e
+    finally:
+        tree.close()
+
+
+def _roll_back(
+    tree: _Tree, staging: _Dir, placements: list[_Placement], others: bool = False
+) -> list[_Placement]:
+    """Undo *placements* in reverse; return those that could not be undone.
+
+    A destination that no longer holds the file this download put there (another
+    download's, say) is left alone, and the original moved aside from it is kept in
+    staging. So is one whose original was gone when it was to be moved aside. If
+    *others* may be moving files into the same destinations, nothing is undone: every
+    destination is left as it is, and every original moved aside kept in staging.
+    """
+    failed: list[_Placement] = []
+    for placement in reversed(placements):
+        name = placement.rel[-1]
+        try:
+            parent = tree.get(placement.rel[:-1])
+            there = _identity(parent.lstat(name))
+            if placement.moved_in and placement.installed is None:
+                # Interrupted before its identity was taken: the file there is the new
+                # one, as it is once the move has taken effect.
+                placement.installed = there
+            ours = placement.installed is not None and there == placement.installed
+            if placement.backup is not None:
+                if staging.lstat(placement.backup) is None:
+                    failed.append(placement)  # Something else removed it from staging.
+                elif others:
+                    # Another process moving files in may have moved one there after the
+                    # original was moved aside, and this download replaced it (another
+                    # download of the checkpoint, that may have finished), or may hold
+                    # what is there aside, about to move its own in: moving the original
+                    # back would replace the file that one relies on, or be left there
+                    # once it has finished.
+                    placement.left_in_place = ours
+                    failed.append(placement)
+                elif there is None or ours:
+                    # Moving the original back also replaces the new file.
+                    try:
+                        staging.move(placement.backup, parent, name)
+                    except OSError:
+                        # As when it was moved aside, the rename may have taken effect
+                        # though it reported a failure. With a descriptor, it did if
+                        # staging, listed afresh (a cached lookup can still show the
+                        # name), no longer holds the original. With paths, another
+                        # directory may have taken staging's name.
+                        if staging._fd is None or placement.backup in staging.listdir():
+                            raise
+                else:
+                    failed.append(placement)
+            elif ours and (placement.existed or others):
+                # The file there when the download started was gone when it was to be
+                # moved aside (another download of the checkpoint had moved it aside,
+                # say, and may have finished), or another process moving files in may
+                # have moved one there just before this download replaced it (as above):
+                # the new file is left in its place.
+                placement.left_in_place = True
+                failed.append(placement)
+            elif ours:
+                with contextlib.suppress(FileNotFoundError):
+                    parent.unlink(name)
+        except OSError:
+            failed.append(placement)
+    return failed
+
+
+def _describe(staging: _Dir, failed: list[_Placement]) -> str:
+    """Say where the files of placements that could not be undone are; empty if none."""
+    kept: list[str] = []
+    lost: list[str] = []
+    left: list[str] = []
+    replaced: list[str] = []
+    added: list[str] = []
+    swapped: list[str] = []
+    for p in failed:
+        path = "/".join(p.rel)
+        if p.backup is None:
+            if not p.left_in_place:
+                left.append(path)
+            else:
+                (replaced if p.existed else added).append(path)
+        elif not _exists(staging, p.backup):
+            lost.append(path)
+        elif p.left_in_place:
+            swapped.append(f"{path} as {p.backup}")
+        else:
+            kept.append(f"{path} as {p.backup}")
+    notes: list[str] = []
+    if kept:
+        notes.append(
+            f"the originals are kept in {staging.path} ({_MANIFEST} there lists them): "
+            f"{', '.join(kept)}"
+        )
+    if lost:
+        notes.append(
+            f"the originals of {', '.join(lost)} were moved aside into {staging.path} "
+            "and then removed from it by another process"
+        )
+    if left:
+        notes.append(f"these new files could not be removed: {', '.join(left)}")
+    if replaced:
+        notes.append(
+            "these new files were left in place of originals that were gone when they "
+            f"were to be moved aside (another download may have moved them): {', '.join(replaced)}"
+        )
+    # Left in place as another process may be moving files in (see _roll_back).
+    others = (
+        "as another process may be moving files there too (another download of the "
+        "checkpoint may have moved its own there, which this one replaced)"
+    )
+    if added:
+        notes.append(
+            "these new files were left where there were none when the download started, "
+            f"{others}: {', '.join(added)}"
+        )
+    if swapped:
+        notes.append(
+            f"these new files were left in place, {others}, and the originals they "
+            f"replaced are kept in {staging.path} ({_MANIFEST} there lists them): "
+            f"{', '.join(swapped)}"
+        )
+    if kept or swapped:
+        # The staging directory is kept whole (see _Dir.remove_staging).
+        notes.append(
+            "to finish, download again (then delete the staging directory, which also "
+            "holds the files downloaded), or move the originals back by hand"
+        )
+    return "; ".join(notes)
+
+
+def _exists(directory: _Dir, name: str) -> bool:
+    try:
+        return directory.lstat(name) is not None
+    except OSError:
+        return True  # Unknown; do not claim it is gone.
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -312,35 +1953,75 @@ def _open_url(url: str) -> http.client.HTTPResponse:
 
 
 def _download_file(
-    url: str, dest: Path, name: str, *, on_progress: Callable[[], None] | None = None
-) -> None:
-    """Stream one signed URL to *dest*, failing on a truncated body.
+    url: str,
+    directory: _Dir,
+    file_name: str,
+    name: str,
+    *,
+    on_progress: Callable[[], None] | None = None,
+) -> tuple[int, int]:
+    """Stream the signed URL of checkpoint file *name* to *file_name* in *directory*.
 
-    *on_progress* is called after each chunk is written.
+    Returns (st_dev, st_ino) of the file it created. Fails on a truncated body.
+    *on_progress* is called after each chunk is written. Network failures become
+    WeightsDownloadError here; local file errors propagate as OSError.
     """
     if urllib.parse.urlsplit(url).scheme not in _HTTP_SCHEMES:
         raise WeightsDownloadError(f"Refusing to download {name!r} from a non-HTTP URL.")
-    received = 0
-    expected: int | None = None
-    try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with _open_url(url) as response, open(dest, "wb") as f:
-            content_length = response.headers.get("Content-Length")
-            expected = int(content_length) if content_length is not None else None
-            while chunk := response.read(_CHUNK_SIZE):
-                f.write(chunk)
-                received += len(chunk)
-                if on_progress is not None:
-                    on_progress()
-    except (OSError, http.client.HTTPException) as e:
-        # OSError covers URLError/HTTPError, timeouts, dropped connections and a full
-        # disk; HTTPException covers a body that ends early (IncompleteRead).
-        raise WeightsDownloadError(
+
+    def network_error(e: Exception) -> WeightsDownloadError:
+        # OSError covers URLError/HTTPError, timeouts and dropped connections;
+        # HTTPException covers a body that ends early (IncompleteRead).
+        return WeightsDownloadError(
             f"Failed to download {name!r}: {e}. "
             "The signed URL may have expired or the connection dropped; try downloading again."
-        ) from e
+        )
+
+    try:
+        response = _open_url(url)
+    except (OSError, http.client.HTTPException) as e:
+        raise network_error(e) from e
+    received = 0
+    with response, directory.create_file(file_name) as f:
+        expected = _content_length(response.headers.get("Content-Length"))
+        while True:
+            try:
+                chunk = response.read(_CHUNK_SIZE)
+            except (OSError, http.client.HTTPException) as e:
+                raise network_error(e) from e
+            if not chunk:
+                break
+            f.write(chunk)
+            received += len(chunk)
+            if on_progress is not None:
+                on_progress()
+        # Taken once the data is written: some filesystems number a file by where its
+        # data starts (FAT on macOS), and an empty file has none yet.
+        f.flush()
+        try:
+            found = os.fstat(f.fileno())
+        except OSError:
+            # CPython 3.12.0 cannot fstat a file on FAT or exFAT on Windows. Staging is
+            # private, so the name still leads to the file just written.
+            found = None
+    if found is None:
+        found = directory.lstat(file_name)
+        if found is None:
+            raise FileNotFoundError(
+                errno.ENOENT, "Removed while it was written", str(directory.path / file_name)
+            )
     if expected is not None and received != expected:
         raise WeightsDownloadError(
             f"Download of {name!r} is incomplete ({received} of {expected} bytes). "
             "Check your network connection and try again."
         )
+    return (found.st_dev, found.st_ino)
+
+
+def _content_length(value: str | None) -> int | None:
+    """Parse a Content-Length header; None if it is missing or malformed."""
+    try:
+        length = int(value) if value is not None else None
+    except ValueError:
+        return None
+    return length if length is not None and length >= 0 else None

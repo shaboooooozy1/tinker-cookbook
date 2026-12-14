@@ -2,25 +2,60 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
+import http.server
+import inspect
 import io
+import json
+import logging
+import os
+import stat
+import struct
+import sys
+import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+import zlib
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import tinker
 
 from tinker_cookbook.exceptions import WeightsDownloadError
-from tinker_cookbook.weights._download import _HttpOnlyRedirectHandler, _open_url, download
+from tinker_cookbook.weights import _download
+from tinker_cookbook.weights._download import (
+    _content_length,
+    _Dir,
+    _download_file,
+    _HttpOnlyRedirectHandler,
+    _identity,
+    _is_link,
+    _NotTheNewDirectory,
+    _open_url,
+    _others_can_change,
+    _Staged,
+    _write_manifest,
+    download,
+)
 
 EXTERNAL_PATH = "tinker://run-1/external_weights/my-export"
 SAMPLER_PATH = "tinker://run-1/sampler_weights/final"
 EXPORT_PATH = "tinker://run-2/external_weights/download"
+
+
+@pytest.fixture(autouse=True, params=[True, False], ids=["dir-fd", "paths"])
+def file_ops_mode(request: pytest.FixtureRequest) -> Iterator[bool]:
+    """Run every test with descriptor-relative file operations and with the path fallback."""
+    if request.param and not _download._FD_OPS:
+        pytest.skip("descriptor-relative file operations are not supported here")
+    with patch.object(_download, "_FD_OPS", request.param):
+        yield request.param
 
 
 class _FakeHTTPResponse:
@@ -111,6 +146,297 @@ def _patched(
 
 
 @contextmanager
+def _shared_staging(
+    output_dir: Path,
+    mode: int = 0o770,
+    *,
+    staging_mode: int = 0o770,
+    staging_group: int | None = None,
+) -> Iterator[None]:
+    """Staging that keeps *staging_mode*, writable by others (a filesystem with fixed modes).
+
+    *output_dir* is given the current user's group and *mode*: by default, it is
+    writable by that group, as the staging directory is, and as every directory is on
+    such a filesystem. That also clears a setgid bit it inherited, which would decide
+    the group of the files, and which a chmod by a user not in that group clears from
+    the staging directory. The staging directory gets the current user's group (in a
+    directory that is not setgid), or *staging_group*.
+    """
+    if hasattr(os, "chown"):
+        os.chown(output_dir, -1, os.getegid())
+    output_dir.chmod(mode)
+    real_mkdir = _Dir._mkdir
+
+    def mkdir(self: _Dir, name: str, mode: int) -> None:
+        real_mkdir(self, name, mode)
+        if name.endswith(".download"):
+            os.chmod(self.path / name, staging_mode)
+            if staging_group is not None:
+                _give_group(self.path / name, staging_group)
+
+    with (
+        patch.object(_Dir, "_mkdir", mkdir),
+        # os.fchmod exists on Windows only from Python 3.13.
+        patch.object(os, "fchmod", lambda fd, mode: None, create=True),
+    ):
+        yield
+
+
+def _resembling(
+    found: os.stat_result, original: os.stat_result, *, dev: int = 0, uid: int = 0
+) -> os.stat_result:
+    """*found* with the inode number, device and owner of *original*, plus *dev* and *uid*."""
+    values = list(found)
+    values[1] = original.st_ino
+    values[2] = original.st_dev + dev
+    values[4] = original.st_uid + uid
+    return os.stat_result(values)
+
+
+# A POSIX default ACL (system.posix_acl_default, version 2) that lets uid 4242 in.
+_UNDEFINED_ID = 0xFFFFFFFF
+_TEAM_ACL = struct.pack("<I", 2) + b"".join(
+    struct.pack("<HHI", tag, perm, uid)
+    for tag, perm, uid in [
+        (0x01, 7, _UNDEFINED_ID),  # user::rwx
+        (0x02, 7, 4242),  # user:4242:rwx
+        (0x04, 0, _UNDEFINED_ID),  # group::---
+        (0x10, 7, _UNDEFINED_ID),  # mask::rwx
+        (0x20, 0, _UNDEFINED_ID),  # other::---
+    ]
+)
+
+
+def _set_default_acl(path: Path, acl: bytes) -> None:
+    setxattr = getattr(os, "setxattr", None)
+    if setxattr is None:
+        pytest.skip("no extended attributes here")
+    try:
+        setxattr(path, "system.posix_acl_default", acl)
+    except OSError as e:
+        pytest.skip(f"no POSIX ACLs here: {e}")
+
+
+def _other_group(path: Path) -> int:
+    """A group other than *path*'s that the current user can give its own directories."""
+    current = path.stat().st_gid
+    if not hasattr(os, "chown"):
+        pytest.skip("no POSIX groups here")
+    if os.geteuid() == 0:
+        return current + 1
+    groups = [group for group in os.getgroups() if group != current]
+    if not groups:
+        pytest.skip("needs a second group")
+    return groups[0]
+
+
+# Descriptors above this are not looked at: a test opens far fewer.
+_MAX_DESCRIPTOR = 4096
+
+
+def _descriptors() -> list[tuple[int, os.stat_result]]:
+    """Each descriptor this process has, with what it is open on.
+
+    Found by trying each number rather than by listing /dev/fd, which needs /proc on
+    Linux (and fdescfs on FreeBSD) to list them all.
+    """
+    found: list[tuple[int, os.stat_result]] = []
+    for fd in range(_MAX_DESCRIPTOR):
+        with suppress(OSError):
+            found.append((fd, os.fstat(fd)))
+    return found
+
+
+def _open_directories() -> set[tuple[int, int] | None]:
+    """(st_dev, st_ino) of each directory this process has a descriptor for."""
+    return {_identity(st) for _, st in _descriptors() if stat.S_ISDIR(st.st_mode)}
+
+
+def _directory_descriptors() -> dict[tuple[int, int] | None, int]:
+    """How many descriptors this process has for each directory, by (st_dev, st_ino)."""
+    counts: dict[tuple[int, int] | None, int] = {}
+    for _, st in _descriptors():
+        if stat.S_ISDIR(st.st_mode):
+            counts[_identity(st)] = counts.get(_identity(st), 0) + 1
+    return counts
+
+
+def _not_our_group() -> int:
+    """A group other than the current user's own that it can give its own directories."""
+    if not hasattr(os, "chown"):
+        pytest.skip("no POSIX groups here")
+    if os.geteuid() == 0:
+        return os.getegid() + 1
+    groups = [group for group in os.getgroups() if group != os.getegid()]
+    if not groups:
+        pytest.skip("needs a second group")
+    return groups[0]
+
+
+def _give_group(path: Path, group: int) -> None:
+    try:
+        os.chown(path, -1, group)
+    except OSError as e:
+        # EINVAL: the group is not mapped in this user namespace.
+        if e.errno not in (errno.EINVAL, errno.EPERM):
+            raise
+        pytest.skip("cannot give a directory another group here")
+
+
+class _Listed:
+    """An entry as os.scandir lists it, for a name the directory need not hold; its
+    inode number cannot be had if *number* is None (as when Windows looks it up and it
+    is gone)."""
+
+    def __init__(self, name: str, number: int | None = 0):
+        self.name, self._number = name, number
+
+    def inode(self) -> int:
+        if self._number is None:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", self.name)
+        return self._number
+
+
+# The inode number a FUSE filesystem that does not number the entries it lists lists each of
+# them with (FUSE_UNKNOWN_INO), and what an entry found under another spelling must agree on
+# where it does: written out here so a test fails if the module stops comparing one.
+_FUSE_UNKNOWN_INO = 0xFFFFFFFF
+_COMPARED = ("st_mode", "st_size", "st_nlink", "st_mtime_ns", "st_ctime_ns")
+
+
+class _Changed:
+    """A stat result with some of its fields changed."""
+
+    def __init__(self, real: os.stat_result, **changes: int):
+        self._real, self._changes = real, changes
+
+    def __getattr__(self, name: str) -> Any:
+        return self._changes[name] if name in self._changes else getattr(self._real, name)
+
+
+@contextmanager
+def _listing(change: Callable[[Path, list[str]], list[Any]]) -> Iterator[None]:
+    """Patch os.scandir: a directory listed by its path lists what *change* returns,
+    given the path and the names it holds (*change* can raise instead). A name it holds
+    is listed as it is, another name with inode number 0, and a _Listed as it is."""
+    real_scandir = os.scandir
+
+    def scandir(path: Any = ".") -> Any:
+        if not isinstance(path, (str, os.PathLike)):
+            return real_scandir(path)
+        with real_scandir(path) as listed:
+            entries = {entry.name: entry for entry in listed}
+        changed = change(Path(path), list(entries))
+        return nullcontext(
+            [entries.get(e, _Listed(e)) if isinstance(e, str) else e for e in changed]
+        )
+
+    with patch.object(os, "scandir", scandir):
+        yield
+
+
+@contextmanager
+def _mkdir_ignoring_case(directory: Path) -> Iterator[list[str]]:
+    """Make directories in *directory* as a filesystem that ignores case does: a name an
+    entry there has in any case is taken. Yields the names refused, as they are."""
+    real_mkdir = _Dir._mkdir
+    refused: list[str] = []
+
+    def mkdir(self: _Dir, name: str, mode: int) -> None:
+        if self.path == directory and any(
+            entry.lower() == name.lower() for entry in os.listdir(directory)
+        ):
+            refused.append(name)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(directory / name))
+        real_mkdir(self, name, mode)
+
+    with patch.object(_Dir, "_mkdir", mkdir):
+        yield refused
+
+
+# How the error ends when originals are kept in the staging directory.
+_TO_FINISH = (
+    "; to finish, download again (then delete the staging directory, which also holds "
+    "the files downloaded), or move the originals back by hand."
+)
+
+
+@contextmanager
+def _fuse_ignoring_case(directories: set[Path], *, details_kept: bool) -> Iterator[None]:
+    """Make *directories* look as a FUSE filesystem that ignores case and lists no
+    inode numbers does (exfat-fuse, fusefat, sshfs to such a server): a name finds the
+    entry listed under any spelling of it. If *details_kept*, the details found for a
+    spelling are kept until a file is moved to or from that spelling (as FUSE keeps
+    them for a while), whatever happens to the entry under another spelling."""
+    real_lstat, real_move, real_stat = _Dir.lstat, _Dir.move, Path.stat
+    real_scan_numbered = _download._scan_numbered
+    kept: dict[tuple[Path, str], os.stat_result] = {}
+
+    def read(directory: Path, name: str) -> str:
+        if directory not in directories:
+            return name
+        same = [entry for entry in os.listdir(directory) if entry.lower() == name.lower()]
+        return same[0] if same else name
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if self.path not in directories:
+            return real_lstat(self, name)
+        if (self.path, name) in kept:
+            return kept[self.path, name]
+        found = real_lstat(self, read(self.path, name))
+        if found is not None and details_kept:
+            kept[self.path, name] = found
+        return found
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        kept.pop((self.path, name), None)
+        kept.pop((dst.path, dst_name), None)
+        real_move(self, read(self.path, name), dst, read(dst.path, dst_name))
+
+    def stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        return real_stat(self.parent / read(self.parent, self.name), follow_symlinks=False)
+
+    def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+        return dict.fromkeys(real_scan_numbered(directory), _FUSE_UNKNOWN_INO)
+
+    with (
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "move", move),
+        patch.object(Path, "stat", stat),
+        patch.object(_download, "_scan_numbered", scan_numbered),
+    ):
+        yield
+
+
+@contextmanager
+def _lagging_listings() -> Iterator[None]:
+    """List directories through descriptors as btrfs does.
+
+    That is, as they were when the descriptor was opened or last listed (os.listdir
+    rewinds it afterwards): entries made since are missing.
+    """
+    real_open, real_listdir = os.open, os.listdir
+    seen: dict[int, set[str]] = {}
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        seen.pop(fd, None)
+        if flags & os.O_DIRECTORY:
+            seen[fd] = set(real_listdir(f"/proc/self/fd/{fd}"))
+        return fd
+
+    def listdir(path: Any = ".") -> list[str]:
+        if not isinstance(path, int):
+            return real_listdir(path)
+        now = real_listdir(path)
+        then, seen[path] = seen.get(path), set(now)
+        return now if then is None else [name for name in now if name in then]
+
+    with patch.object(os, "open", open_), patch.object(os, "listdir", listdir):
+        yield
+
+
+@contextmanager
 def _slow_clock(seconds_per_read: float) -> Iterator[Callable[[], None]]:
     """Patch the download's clock; yields an ``on_read`` hook that advances it."""
     now = [0.0]
@@ -150,8 +476,24 @@ class TestExternalWeights:
         rest_client.set_checkpoint_ttl_from_tinker_path.assert_not_called()
         service_client.close.assert_called_once_with("success")
 
-    def test_rejects_path_traversal_before_writing(self, tmp_path: Path):
-        urls = {"ok.json": "https://storage/a", "../../escape.txt": "https://storage/b"}
+    @pytest.mark.parametrize(
+        "unsafe",
+        [
+            "../../escape.txt",
+            "x/../../escape.txt",
+            "/abs.txt",
+            "",
+            ".",
+            "a\0b",
+            # SMB reads a backslash as a separator, on any system.
+            "..\\escape.txt",
+            "x\\..\\..\\escape.txt",
+            "sub\\a.json",
+            "sub/..\\..\\escape.txt",
+        ],
+    )
+    def test_rejects_path_traversal_before_writing(self, tmp_path: Path, unsafe: str):
+        urls = {"ok.json": "https://storage/a", unsafe: "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
         out = tmp_path / "out"
 
@@ -184,6 +526,33 @@ class TestExternalWeights:
 
         assert rest_client.get_external_weights_urls.call_count == 2
         assert [c.args[0] for c in urlopen.call_args_list] == ["https://new/a", "https://new/b"]
+
+    def test_urls_are_resigned_between_files_once_they_near_expiry(self, tmp_path: Path):
+        start = datetime.now(UTC)
+        now = [start]
+        old = {"a.bin": "https://old/a", "b.bin": "https://old/b"}
+        new = {"a.bin": "https://new/a", "b.bin": "https://new/b"}
+        service_client, rest_client, _ = _clients(
+            tinker.types.ExternalWeightsUrlsResponse(
+                urls=old, expires=start + timedelta(minutes=10)
+            ),
+            tinker.types.ExternalWeightsUrlsResponse(urls=new, expires=start + timedelta(hours=1)),
+        )
+
+        def three_minutes_per_read() -> None:
+            now[0] += timedelta(minutes=3)
+
+        bodies = {"https://old/a": b"a", "https://new/b": b"b"}
+        with (
+            patch("tinker_cookbook.weights._download.datetime") as fake_datetime,
+            _patched(service_client, bodies, on_read=three_minutes_per_read) as urlopen,
+        ):
+            fake_datetime.now.side_effect = lambda tz=None: now[0]
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # a.bin takes 6 minutes, after which the URLs expire within 5: b.bin gets a fresh one.
+        assert [c.args[0] for c in urlopen.call_args_list] == ["https://old/a", "https://new/b"]
+        assert rest_client.get_external_weights_urls.call_count == 2
 
     def test_truncated_body_raises(self, tmp_path: Path):
         service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
@@ -269,36 +638,56 @@ class TestExternalWeights:
             (tmp_path / "a.json").mkdir(exist_ok=True)
             (tmp_path / "a.json" / "keep.txt").write_bytes(b"mine")
 
-        with _patched(
-            service_client, {"https://storage/a": b"{}"}, on_read=user_creates_a_directory
+        real_move = _Dir.move
+        moved_to: list[str] = []
+
+        def recording_move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            moved_to.append(dst_name)
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(
+                service_client, {"https://storage/a": b"{}"}, on_read=user_creates_a_directory
+            ),
+            patch.object(_Dir, "move", recording_move),
         ):
             with pytest.raises(WeightsDownloadError, match="is a directory"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
         assert (tmp_path / "a.json" / "keep.txt").read_bytes() == b"mine"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+        # The directory is refused where it is, never moved aside.
+        assert moved_to == []
 
     def test_failed_move_restores_the_files_already_moved(self, tmp_path: Path):
-        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        # 0-new.json has no original, so rolling back must delete it again.
+        urls = {
+            "0-new.json": "https://storage/0",
+            "a.json": "https://storage/a",
+            "b.bin": "https://storage/b",
+        }
         service_client, _, _ = _clients(_urls_response(urls))
         (tmp_path / "a.json").write_bytes(b"old")
         (tmp_path / "b.bin").write_bytes(b"old weights")
-        b_dest = (tmp_path / "b.bin").resolve()
-        real_replace = Path.replace
+        real_move = _Dir.move
         failed = False
 
-        def replace_failing_once_on_b(self: Path, target: str | Path) -> Path:
+        def move_failing_once_onto_b(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             # a.json is already in place when the new b.bin fails to move in.
             nonlocal failed
-            if Path(target) == b_dest and not failed:
+            if dst_name == "b.bin" and not failed:
                 failed = True
                 raise OSError("disk full")
-            return real_replace(self, target)
+            real_move(self, name, dst, dst_name)
 
-        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        bodies = {
+            "https://storage/0": b"{}",
+            "https://storage/a": b"new",
+            "https://storage/b": b"new weights",
+        }
         with (
             _patched(service_client, bodies),
-            patch.object(Path, "replace", replace_failing_once_on_b),
+            patch.object(_Dir, "move", move_failing_once_onto_b),
         ):
             with pytest.raises(WeightsDownloadError, match="were restored"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
@@ -308,28 +697,5468 @@ class TestExternalWeights:
         assert (tmp_path / "b.bin").read_bytes() == b"old weights"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.bin"]
 
+    def test_an_original_that_cannot_be_moved_aside_stays_in_place(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move = _Dir.move
+
+        def move_failing_on_backup(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name.startswith("backup-"):
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", move_failing_on_backup),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_downloads_into_one_directory_move_their_files_in_one_at_a_time(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A second download of the checkpoint into the directory, while the first has
+        # moved a file there aside: moving its own in then, it would make the first
+        # find a file where it moved one aside, and fail. It waits for the first.
+        if not file_ops_mode:
+            pytest.skip("with paths, downloads do not take turns")
+        fcntl = pytest.importorskip("fcntl")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls), _urls_response(urls))
+        real_move, real_flock = _Dir.move, fcntl.flock
+        aside, go, held_off = threading.Event(), threading.Event(), threading.Event()
+        errors: dict[str, BaseException] = {}
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if threading.current_thread().name == "first" and dst_name == "backup-0":
+                aside.set()
+                go.wait(10)
+
+        def flock(fd: int, operation: int) -> None:
+            # Shows that the second waited for the lock, not only for something else.
+            try:
+                real_flock(fd, operation)
+            except BlockingIOError:
+                if threading.current_thread().name == "second":
+                    held_off.set()
+                raise
+
+        def run() -> None:
+            try:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            except BaseException as e:
+                errors[threading.current_thread().name] = e
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(fcntl, "flock", flock),
+        ):
+            first = threading.Thread(target=run, name="first")
+            second = threading.Thread(target=run, name="second")
+            first.start()
+            assert aside.wait(10)
+            second.start()
+            # Released once the second has found the lock held, however long it takes
+            # the second to get there.
+            held_off.wait(10)
+            waited = second.is_alive()
+            go.set()
+            first.join(10)
+            second.join(10)
+
+        assert errors == {}
+        assert waited
+        assert held_off.is_set()
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "a.json": b"new-a",
+            "b.json": b"new-b",
+        }
+
+    def test_downloads_that_cannot_take_turns_leave_no_file_missing(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Two downloads of the checkpoint into an empty directory, that cannot take turns
+        # (with paths, or without such locks). The second moves a.json in and the first
+        # moves its own over it; the first then finds b.json, moved in by the second
+        # where it moved nothing aside, and fails. Its a.json, where there was none, is
+        # left there: removing it would leave the second, which succeeded, without one.
+        fcntl = pytest.importorskip("fcntl") if file_ops_mode else None
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls), _urls_response(urls))
+        real_move = _Dir.move
+        steps = {
+            step: threading.Event()
+            for step in (
+                "first at a",
+                "second moved a",
+                "first moved a",
+                "first at b",
+                "second moved b",
+            )
+        }
+        errors: dict[str, BaseException] = {}
+
+        def after(step: str) -> None:
+            assert steps[step].wait(10), step
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            who = threading.current_thread().name
+            moving_in = name.startswith("file-")
+            if moving_in and dst_name == "a.json" and who == "second":
+                after("first at a")
+                real_move(self, name, dst, dst_name)
+                steps["second moved a"].set()
+            elif moving_in and dst_name == "a.json" and who == "first":
+                steps["first at a"].set()
+                after("second moved a")
+                real_move(self, name, dst, dst_name)
+                steps["first moved a"].set()
+            elif name == "b.json" and dst_name.startswith("backup-") and who == "first":
+                try:
+                    real_move(self, name, dst, dst_name)
+                finally:
+                    # Looks at b.json again once the second has moved its own there.
+                    steps["first at b"].set()
+                    after("second moved b")
+            else:
+                if name == "b.json" and dst_name.startswith("backup-"):
+                    after("first moved a")
+                    after("first at b")
+                real_move(self, name, dst, dst_name)
+                if moving_in and dst_name == "b.json":
+                    steps["second moved b"].set()
+
+        def no_locks(fd: int, operation: int) -> None:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+        def run() -> None:
+            try:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            except BaseException as e:
+                errors[threading.current_thread().name] = e
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(fcntl, "flock", no_locks) if fcntl is not None else nullcontext(),
+        ):
+            threads = [threading.Thread(target=run, name=name) for name in ("first", "second")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+
+        assert list(errors) == ["first"]
+        assert isinstance(errors["first"], WeightsDownloadError)
+        assert "finds another file or directory" in str(errors["first"])
+        assert str(errors["first"]).endswith(
+            "left where there were none when the download started, as another process may "
+            "be moving files there too (another download of the checkpoint may have moved "
+            "its own there, which this one replaced): a.json."
+        )
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "a.json": b"new-a",
+            "b.json": b"new-b",
+        }
+
+    def test_downloads_that_cannot_take_turns_restore_no_original_over_the_other(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, into a directory holding the checkpoint already: the first moves the
+        # original a.json aside, the second (finding nothing there to move aside) moves
+        # its a.json in and the first its own over it. The second moves the original
+        # b.json aside and its own in, while the first finds nothing at b.json to move
+        # aside, then the second's file, and fails. Moving the original a.json back would
+        # replace the file the second, which succeeded, relies on: it is kept in staging.
+        fcntl = pytest.importorskip("fcntl") if file_ops_mode else None
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls), _urls_response(urls))
+        real_move = _Dir.move
+        steps = {
+            step: threading.Event()
+            for step in (
+                "second checked a",
+                "first moved a aside",
+                "first at a",
+                "second moved a",
+                "first moved a",
+                "first checked b",
+                "second moved b aside",
+                "first at b",
+                "second moved b",
+            )
+        }
+        errors: dict[str, BaseException] = {}
+        real_lists = _Dir.lists
+
+        def lists(self: _Dir, name: str, found: os.stat_result, **kwargs: Any) -> bool:
+            # Each one's move-time check of the original, before the other moves it aside.
+            listed = real_lists(self, name, found, **kwargs)
+            who = threading.current_thread().name
+            if (name, who) == ("a.json", "second"):
+                steps["second checked a"].set()
+            if (name, who) == ("b.json", "first"):
+                steps["first checked b"].set()
+            return listed
+
+        def after(step: str) -> None:
+            assert steps[step].wait(10), step
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            who = threading.current_thread().name
+            moving_in = name.startswith("file-")
+            if name == "a.json" and who == "first":
+                after("second checked a")
+                real_move(self, name, dst, dst_name)
+                steps["first moved a aside"].set()
+            elif name == "a.json" and who == "second":
+                after("first moved a aside")
+                real_move(self, name, dst, dst_name)
+            elif moving_in and dst_name == "a.json" and who == "second":
+                after("first at a")
+                real_move(self, name, dst, dst_name)
+                steps["second moved a"].set()
+            elif moving_in and dst_name == "a.json" and who == "first":
+                steps["first at a"].set()
+                after("second moved a")
+                real_move(self, name, dst, dst_name)
+                steps["first moved a"].set()
+            elif name == "b.json" and who == "second":
+                after("first checked b")
+                real_move(self, name, dst, dst_name)
+                steps["second moved b aside"].set()
+            elif name == "b.json" and who == "first":
+                after("second moved b aside")
+                try:
+                    real_move(self, name, dst, dst_name)
+                finally:
+                    steps["first at b"].set()
+                    after("second moved b")
+            elif moving_in and dst_name == "b.json" and who == "second":
+                after("first at b")
+                real_move(self, name, dst, dst_name)
+                steps["second moved b"].set()
+            else:
+                real_move(self, name, dst, dst_name)
+
+        def no_locks(fd: int, operation: int) -> None:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+        def run() -> None:
+            try:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            except BaseException as e:
+                errors[threading.current_thread().name] = e
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lists", lists),
+            patch.object(fcntl, "flock", no_locks) if fcntl is not None else nullcontext(),
+        ):
+            threads = [threading.Thread(target=run, name=name) for name in ("first", "second")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+
+        assert list(errors) == ["first"], errors
+        assert isinstance(errors["first"], WeightsDownloadError)
+        assert "b.json finds another file or directory" in str(errors["first"])
+        (staging,) = tmp_path.glob(".*.download")
+        assert str(errors["first"]).endswith(
+            f"kept in {staging} (manifest.json there lists them): a.json as backup-0" + _TO_FINISH
+        )
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p != staging} == {
+            "a.json": b"new-a",
+            "b.json": b"new-b",
+        }
+
+    def test_downloads_that_cannot_take_turns_restore_no_original_where_another_moves_in(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Three, into a directory holding the checkpoint already. The first moves the
+        # original a.json aside and its own in, the second moves that aside and its own
+        # in, and the third moves that aside, about to move its own in. The second moves
+        # the original b.json aside and its own in, while the first finds nothing at
+        # b.json to move aside, then the second's file, and fails. a.json is empty then,
+        # but moving the original back would leave it there, for the third to fail on
+        # (or, had it already looked, to replace): it is kept in staging.
+        fcntl = pytest.importorskip("fcntl") if file_ops_mode else None
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(*(_urls_response(urls) for _ in range(3)))
+        real_move, real_lists = _Dir.move, _Dir.lists
+        steps = {
+            step: threading.Event()
+            for step in (
+                "first moved a",
+                "second moved a",
+                "third moved a aside",
+                "first checked b",
+                "second moved b aside",
+                "first at b",
+                "second moved b",
+                "first done",
+            )
+        }
+        errors: dict[str, BaseException] = {}
+
+        def after(*names: str) -> None:
+            for step in names:
+                assert steps[step].wait(10), step
+
+        def lists(self: _Dir, name: str, found: os.stat_result, **kwargs: Any) -> bool:
+            # Each one's move-time check of a.json, not while another has moved the file
+            # there aside and not yet its own in (it would rightly fail).
+            who = threading.current_thread().name
+            if (name, who) == ("a.json", "second"):
+                after("first moved a")
+            if (name, who) == ("a.json", "third"):
+                after("second moved a")
+            listed = real_lists(self, name, found, **kwargs)
+            if (name, who) == ("b.json", "first"):
+                steps["first checked b"].set()
+            return listed
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            who = threading.current_thread().name
+            moving_in = name.startswith("file-")
+            if moving_in and dst_name == "a.json" and who == "first":
+                real_move(self, name, dst, dst_name)
+                steps["first moved a"].set()
+            elif name == "a.json" and who == "second":
+                after("first moved a")
+                real_move(self, name, dst, dst_name)
+            elif moving_in and dst_name == "a.json" and who == "second":
+                real_move(self, name, dst, dst_name)
+                steps["second moved a"].set()
+            elif name == "a.json" and who == "third":
+                after("second moved a")
+                real_move(self, name, dst, dst_name)
+                steps["third moved a aside"].set()
+                after("first done")
+            elif name == "b.json" and who == "second":
+                after("first checked b")
+                real_move(self, name, dst, dst_name)
+                steps["second moved b aside"].set()
+            elif name == "b.json" and who == "first":
+                after("second moved b aside")
+                try:
+                    real_move(self, name, dst, dst_name)
+                finally:
+                    steps["first at b"].set()
+                    after("second moved b", "third moved a aside")
+            elif moving_in and dst_name == "b.json" and who == "second":
+                after("first at b")
+                real_move(self, name, dst, dst_name)
+                steps["second moved b"].set()
+            else:
+                real_move(self, name, dst, dst_name)
+
+        def no_locks(fd: int, operation: int) -> None:
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+        def run() -> None:
+            try:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            except BaseException as e:
+                errors[threading.current_thread().name] = e
+            finally:
+                if threading.current_thread().name == "first":
+                    steps["first done"].set()
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lists", lists),
+            patch.object(fcntl, "flock", no_locks) if fcntl is not None else nullcontext(),
+        ):
+            threads = [
+                threading.Thread(target=run, name=name) for name in ("first", "second", "third")
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+
+        assert list(errors) == ["first"], errors
+        assert isinstance(errors["first"], WeightsDownloadError)
+        assert "b.json finds another file or directory" in str(errors["first"])
+        (staging,) = tmp_path.glob(".*.download")
+        assert str(errors["first"]).endswith(
+            f"The move was not entirely undone: the originals are kept in {staging} "
+            "(manifest.json there lists them): a.json as backup-0" + _TO_FINISH
+        )
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p != staging} == {
+            "a.json": b"new-a",
+            "b.json": b"new-b",
+        }
+
+    def test_a_file_whose_original_was_gone_before_the_move_is_left_in_its_place(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # a.json was there when the destinations were checked, but another download
+        # moved it aside before this one reached it: when this download then fails, its
+        # a.json is left in place of the original, as it is not one it made.
+        out, other = tmp_path / "out", tmp_path / "other"
+        out.mkdir()
+        other.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        (out / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_write_manifest, real_move = _download._write_manifest, _Dir.move
+
+        def write_manifest(staging: _Dir, staged: list[_download._Staged]) -> None:
+            os.rename(out / "a.json", other / "backup-0")
+            real_write_manifest(staging, staged)
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name.startswith("file-") and dst_name == "b.json":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_write_manifest", write_manifest),
+            patch.object(_Dir, "move", move),
+            pytest.raises(WeightsDownloadError, match="Input/output error") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert str(raised.value).endswith(
+            "left in place of originals that were gone when they were to be moved aside "
+            "(another download may have moved them): a.json."
+        )
+        assert sorted(p.name for p in out.iterdir()) == ["a.json", "b.json"]
+        assert (out / "a.json").read_bytes() == b"new-a"
+        assert (out / "b.json").read_bytes() == b"old-b"
+        assert (other / "backup-0").read_bytes() == b"old-a"
+
+    @pytest.mark.parametrize("lock", ["held", "unavailable"])
+    def test_a_download_moves_its_files_in_when_it_cannot_take_turns(
+        self, tmp_path: Path, file_ops_mode: bool, lock: str, caplog: pytest.LogCaptureFixture
+    ):
+        # Another process holds the lock for longer than a download waits (it may hang,
+        # or be another user's), or the filesystem has no such locks.
+        if not file_ops_mode:
+            pytest.skip("with paths, downloads do not take turns")
+        fcntl = pytest.importorskip("fcntl")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        real_flock = fcntl.flock
+
+        def flock(fd: int, operation: int) -> None:
+            if operation & fcntl.LOCK_EX:
+                raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+            real_flock(fd, operation)
+
+        try:
+            if lock == "held":
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            with (
+                _patched(service_client, {"https://storage/a": b"new-a"}),
+                patch.object(_download, "_MOVE_WAIT_SECONDS", 0.3),
+                patch.object(fcntl, "flock", flock) if lock == "unavailable" else nullcontext(),
+                caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+            ):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+        finally:
+            os.close(fd)
+
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        # Waited for the lock only while it was held.
+        assert ("moving these in regardless" in caplog.text) is (lock == "held")
+
     def test_originals_that_cannot_be_restored_are_kept(self, tmp_path: Path):
         service_client, _, _ = _clients(_urls_response({"b.bin": "https://storage/b"}))
         (tmp_path / "b.bin").write_bytes(b"old weights")
-        b_dest = (tmp_path / "b.bin").resolve()
-        real_replace = Path.replace
+        real_move, real_remove_staging = _Dir.move, _Dir.remove_staging
+        cleaned_up: list[list[str]] = []
 
-        def replace_never_reaching_b(self: Path, target: str | Path) -> Path:
+        def remove_staging(
+            self: _Dir, staging: _Dir, *, keep_backups: bool, backups: Iterable[str] = ()
+        ) -> None:
+            cleaned_up.append(list(backups))
+            real_remove_staging(self, staging, keep_backups=keep_backups, backups=backups)
+
+        def move_never_reaching_b(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             # Both the new file and the restored original fail to move in.
-            if Path(target) == b_dest:
+            if dst_name == "b.bin":
                 raise OSError("disk full")
-            return real_replace(self, target)
+            real_move(self, name, dst, dst_name)
 
         bodies = {"https://storage/b": b"new weights"}
         with (
             _patched(service_client, bodies),
-            patch.object(Path, "replace", replace_never_reaching_b),
+            patch.object(_Dir, "move", move_never_reaching_b),
+            patch.object(_Dir, "remove_staging", remove_staging),
         ):
-            with pytest.raises(WeightsDownloadError, match="files they replaced are kept in"):
+            with pytest.raises(
+                WeightsDownloadError, match=r"originals are kept in .*b\.bin as backup-0"
+            ):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
-        (backup_dir,) = tmp_path.glob(".download-backup-*")
-        assert (backup_dir / "b.bin").read_bytes() == b"old weights"
+        # Looked up by name as well as listed: a server can leave it out of listings.
+        assert cleaned_up == [["backup-0"]]
+        (staging,) = tmp_path.glob(".*.download")
+        assert (staging / "backup-0").read_bytes() == b"old weights"
+        manifest = json.loads((staging / "manifest.json").read_text())
+        assert manifest == {"file-0": "b.bin", "backup-0": "b.bin"}
+
+    def test_a_directory_swapped_for_a_symlink_is_not_followed(self, tmp_path: Path):
+        out, outside = tmp_path / "out", tmp_path / "outside"
+        (out / "weights").mkdir(parents=True)
+        (out / "weights" / "model.bin").write_bytes(b"old")
+        outside.mkdir()
+        (outside / "model.bin").write_bytes(b"not yours")
+        service_client, _, _ = _clients(_urls_response({"weights/model.bin": "https://storage/w"}))
+
+        def swap_weights_for_a_symlink() -> None:
+            if not (out / "weights").is_symlink():
+                (out / "weights").rename(out / "weights-moved")
+                (out / "weights").symlink_to(outside, target_is_directory=True)
+
+        with _patched(
+            service_client, {"https://storage/w": b"new"}, on_read=swap_weights_for_a_symlink
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (outside / "model.bin").read_bytes() == b"not yours"
+        assert sorted(p.name for p in outside.iterdir()) == ["model.bin"]
+        assert (out / "weights-moved" / "model.bin").read_bytes() == b"old"
+
+    def test_a_file_swapped_for_a_symlink_is_replaced_not_followed(self, tmp_path: Path):
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"not yours")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+
+        def swap_a_for_a_symlink() -> None:
+            if not (out / "a.json").is_symlink():
+                (out / "a.json").unlink()
+                (out / "a.json").symlink_to(outside)
+
+        with _patched(service_client, {"https://storage/a": b"new"}, on_read=swap_a_for_a_symlink):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert not (out / "a.json").is_symlink()
+        assert (out / "a.json").read_bytes() == b"new"
+        assert outside.read_bytes() == b"not yours"
+        assert sorted(p.name for p in out.iterdir()) == ["a.json"]
+
+    def test_a_symlink_at_a_destination_is_replaced_not_followed(self, tmp_path: Path):
+        out = tmp_path / "out"
+        (out / "private").mkdir(parents=True)
+        (out / "private" / "keep.json").write_bytes(b"mine")
+        (out / "a.json").symlink_to(out / "private" / "keep.json")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+
+        with _patched(service_client, {"https://storage/a": b"new"}):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert not (out / "a.json").is_symlink()
+        assert (out / "a.json").read_bytes() == b"new"
+        assert (out / "private" / "keep.json").read_bytes() == b"mine"
+
+    def test_a_symlinked_directory_inside_the_output_dir_is_refused_before_downloading(
+        self, tmp_path: Path
+    ):
+        out = tmp_path / "out"
+        (out / "private").mkdir(parents=True)
+        (out / "private" / "model.bin").write_bytes(b"mine")
+        (out / "weights").symlink_to(out / "private", target_is_directory=True)
+        service_client, _, _ = _clients(_urls_response({"weights/model.bin": "https://storage/w"}))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="is a symlink"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert (out / "private" / "model.bin").read_bytes() == b"mine"
+
+    def test_two_names_for_the_same_file_are_refused_before_downloading(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "./a.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="same file"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            ".0123456789abcdef.download/manifest.json",
+            ".0123456789ABCDEF.DOWNLOAD/backup-0",
+            ".0123456789abcdef.download./x",
+            ".0123456789abcdef.download /x",
+            ".0123456789abcdef.download. ./x",
+            "sub/.0123456789abcdef.download/backup-0",
+            "sub/.0123456789abcdef.download",
+            ".0123456789abcdef.download::$INDEX_ALLOCATION/x",
+        ],
+    )
+    def test_staging_names_are_refused_before_downloading(self, tmp_path: Path, listed: str):
+        # Files listed under one could pass for the leftovers of an interrupted download,
+        # or replace the originals one kept (as a filesystem that ignores case, or
+        # Windows, reads the name). A download into a subdirectory stages there.
+        urls = {"ok.json": "https://storage/a", listed: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        out = tmp_path / "out"
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="used for staging"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert not out.exists()
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            ".0123456789abcdef0.download/x",
+            ".0123456789abcde.download/x",
+            ".0123456789abcdeg.download/x",
+            "0123456789abcdef.download/x",
+            ".0123456789abcdef.downloads/x",
+            "sub/x.0123456789abcdef.download",
+        ],
+    )
+    def test_names_like_staging_names_are_downloaded(self, tmp_path: Path, listed: str):
+        urls = {listed: "https://storage/a"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {"https://storage/a": b"new"}):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / listed).read_bytes() == b"new"
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            "DOWNLO~1/backup-0",
+            "sub/DOWNLO~1/backup-0",
+            "downlo~1/x",
+            "DOWNLO~2. /x",
+            "DOWNL~10/x",
+            "DO1A2B~1/x",
+            "~1/x",
+            "~1/backup-0",
+            "sub/~2/x",
+            "~1::$INDEX_ALLOCATION/x",
+            "DOWNLO~1::$INDEX_ALLOCATION/x",
+            "sub/WEIGHT~1.SAF",
+            "weights~2.safetensors",
+        ],
+    )
+    def test_short_names_are_refused_before_downloading(self, tmp_path: Path, listed: str):
+        # On FAT, NTFS and SMB, a name like DOWNLO~1 can name another file or directory.
+        # Refused by its characters, so whatever inode number the filesystem gives it
+        # (sshfs numbers each name it is given), and whether or not the directory it is
+        # in can be listed.
+        (tmp_path / ".0123456789abcdef.download").mkdir()
+        (tmp_path / ".0123456789abcdef.download" / "backup-0").write_bytes(b"original")
+        urls = {"ok.json": "https://storage/a", listed: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="may only use ASCII letters"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".0123456789abcdef.download"]
+        assert (tmp_path / ".0123456789abcdef.download" / "backup-0").read_bytes() == b"original"
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            # Samba's mangled names (hash2, and hash with its mangling char): a letter
+            # or digit after ~, whatever it is.
+            "TCWF25~X.TXT",
+            "TFS9FR~Z",
+            "sub/_U01GC~J.TXT",
+            "01234~7C.DOW",
+            "01234^7C.DOW",
+            # An SMB server using Shift JIS or EUC-JP reads the yen sign as \.
+            "..\u00a5escape.txt",
+            "a/..\u00a5..\u00a5escape.txt",
+            # Any other character outside ASCII letters, digits, '.', '_' and '-'.
+            "a~1b",
+            "a.b~1.c",
+            "~1x/y",
+            "a~/x",
+            "model~v2/x",
+            "file~",
+            "\u00e9.json",
+            "a b.json",
+            "a+b.json",
+            "a:b.json",
+            "a*b.json",
+        ],
+    )
+    def test_names_with_other_characters_are_refused_before_downloading(
+        self, tmp_path: Path, listed: str
+    ):
+        (tmp_path / "training_notes.txt").write_bytes(b"notes")
+        urls = {"ok.json": "https://storage/a", listed: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="may only use ASCII letters"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert [p.name for p in tmp_path.iterdir()] == ["training_notes.txt"]
+        assert (tmp_path / "training_notes.txt").read_bytes() == b"notes"
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            "adapter_model.safetensors",
+            "model-00001-of-00002.safetensors",
+            ".gitattributes",
+            "Sub_Dir/A-b.c_d.JSON",
+            "..a/b",
+            "auxiliary.json",
+            "console/com10.json",
+            "lpt.json",
+            "a.con",
+            "nul_model.bin",
+        ],
+    )
+    @pytest.mark.parametrize("again", [False, True])
+    def test_names_with_portable_characters_are_downloaded(
+        self, tmp_path: Path, listed: str, again: bool
+    ):
+        # Again: over the file a download put there before, which its directory lists as
+        # it is spelled.
+        if again:
+            (tmp_path / listed).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / listed).write_bytes(b"old")
+        urls = {listed: "https://storage/a"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {"https://storage/a": b"new"}):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / listed).read_bytes() == b"new"
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            # Windows drops a trailing dot.
+            "a.json.",
+            "...",
+            "sub./x.json",
+            "x/y.",
+            # Windows reads these as devices, with or without an extension.
+            "aux.json",
+            "AUX",
+            "con",
+            "Con.txt",
+            "nul.txt",
+            "prn.tar.gz",
+            "com1.json",
+            "COM9",
+            "com0.bin",
+            "lpt0",
+            "LPT1.bin",
+            "aux/x.json",
+            "sub/nul/x.json",
+        ],
+    )
+    def test_names_windows_reads_as_other_names_are_refused_before_downloading(
+        self, tmp_path: Path, listed: str
+    ):
+        # An SMB server lists such an entry only under a mangled name, so the next
+        # download into the same directory could not tell the entry from another one.
+        urls = {"ok.json": "https://storage/a", listed: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match=r"cannot end in '\.' or be a Windows"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+
+    @staticmethod
+    def _stat_reading(tmp_path: Path, listed: str, existing: str) -> Callable[..., Any]:
+        """Path.stat, finding each part of *existing* by the part of *listed* at its place,
+        as a filesystem finds an entry by another name it gives it."""
+        reads = {
+            tmp_path.joinpath(*Path(listed).parts[:depth]): tmp_path.joinpath(
+                *Path(existing).parts[:depth]
+            )
+            for depth in range(1, len(Path(listed).parts) + 1)
+        }
+        real_stat = Path.stat
+
+        def stat_reading(self: Path, *, follow_symlinks: bool = True) -> Any:
+            return real_stat(reads.get(self, self), follow_symlinks=follow_symlinks)
+
+        return stat_reading
+
+    @pytest.mark.parametrize(
+        ("alias", "victim"),
+        [
+            ("TCWF25_X.TXT", "training_notes.txt"),
+            ("sub/TCWF25_X.TXT", "sub/training_notes.txt"),
+            ("NOTES_X/a.json", "notes/a.json"),
+            ("sub/NOTES_X/a.json", "sub/notes/a.json"),
+        ],
+    )
+    def test_a_name_its_directory_does_not_list_is_refused_before_downloading(
+        self, tmp_path: Path, alias: str, victim: str
+    ):
+        # Another name the filesystem finds one of the entries there by (an SMB mangled
+        # name made with a portable mangling char, say): the entry is not reached by it,
+        # whether a file or a directory on the way to one.
+        (tmp_path / victim).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / victim).write_bytes(b"theirs")
+        urls = {"a.json": "https://storage/a", alias: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", self._stat_reading(tmp_path, alias, victim)),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="does not list it under that name"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # Or made since it was listed, or seen late through a network filesystem's cache.
+        assert "then try again" in str(raised.value)
+        urlopen.assert_not_called()
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize(
+        ("alias", "victim"),
+        [("TCWF25_X.TXT", "training_notes.txt"), ("sub/TCWF25_X.TXT", "sub/training_notes.txt")],
+    )
+    def test_a_name_its_directory_does_not_list_is_refused_when_it_cannot_be_listed_again(
+        self, tmp_path: Path, alias: str, victim: str
+    ):
+        # Listed afresh before refusing, the directory cannot be listed this time, nor
+        # when tried once more (an SMB session dropped, say): what it listed before holds.
+        (tmp_path / victim).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / victim).write_bytes(b"theirs")
+        where = (tmp_path / alias).parent
+        listed: list[Path] = []
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            listed.append(path)
+            if path == where and listed.count(path) > 1:
+                raise OSError(errno.EIO, "Input/output error", str(path))
+            return names
+
+        urls = {"a.json": "https://storage/a", alias: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", self._stat_reading(tmp_path, alias, victim)),
+            _listing(listing),
+        ):
+            with pytest.raises(WeightsDownloadError, match="does not list it under that name"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert listed.count(where) == 3
+        urlopen.assert_not_called()
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize("fails", ["once", "always"])
+    def test_a_directory_that_fails_to_list_is_listed_again_before_its_names_are_checked(
+        self, tmp_path: Path, fails: str
+    ):
+        # An error listing it (from a network filesystem, say) is tried once more, then
+        # refuses: it is not taken for a directory that cannot be listed, where a name it
+        # does not list could not be told from one it does.
+        (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+        listed: list[Path] = []
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            listed.append(path)
+            if path == tmp_path and (fails == "always" or listed.count(path) == 1):
+                raise OSError(errno.EIO, "Input/output error", str(path))
+            return names
+
+        urls = {"a.json": "https://storage/a", "TCWF25_X.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        refused = (
+            "does not list it under that name" if fails == "once" else r"Cannot list .*try again"
+        )
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(
+                Path, "stat", self._stat_reading(tmp_path, "TCWF25_X.TXT", "training_notes.txt")
+            ),
+            _listing(listing),
+        ):
+            with pytest.raises(WeightsDownloadError, match=refused):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # Once more when it fails, and, listed, once more before refusing.
+        assert listed.count(tmp_path) == (3 if fails == "once" else 2)
+        urlopen.assert_not_called()
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "training_notes.txt": b"theirs"
+        }
+
+    @pytest.mark.parametrize(
+        ("alias", "victim", "other"),
+        [
+            ("TRAIN_YE.TXT", "training_notes.txt", "train_ye.txt"),
+            ("TRAIN_YE.TXT", "training_notes.txt", "Train_ye.txt"),
+            ("sub/TRAIN_YE.TXT", "sub/training_notes.txt", "sub/train_ye.txt"),
+            ("NOTES_UH/x.json", "notes_directory/x.json", "notes_uh/y.json"),
+        ],
+    )
+    @pytest.mark.parametrize("numbers", ["listed", "one gone", "none"])
+    def test_a_name_listed_only_in_another_case_for_another_file_is_refused_before_downloading(
+        self, tmp_path: Path, alias: str, victim: str, other: str, numbers: str
+    ):
+        # A filesystem that ignores case lists *other* for the alias's spelling, but the
+        # alias finds *victim* (an SMB mangled name made with a portable mangling char):
+        # the entry listed in another case is another file. Neither an entry whose inode
+        # number cannot be had (gone by the time Windows looks it up) nor one listed
+        # without its number hides that.
+        for rel, body in ((victim, b"theirs"), (other, b"other")):
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_bytes(body)
+        urls = {"a.json": "https://storage/a", alias: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            if numbers == "one gone":
+                return [*names, _Listed(".gone", None)]
+            if numbers == "none":
+                return [_Listed(name, None) for name in names]
+            return names
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", self._stat_reading(tmp_path, alias, victim)),
+            _listing(listing),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="does not list it under that name"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # Named, with what to do if it is the same file after all.
+        parts = zip(Path(alias).parts, Path(victim).parts, Path(other).parts, strict=False)
+        spelling = next(o for a, v, o in parts if a != v)
+        assert f"only as {spelling!r}" in str(raised.value)
+        assert "trying again helps only if it changed just before" in str(raised.value)
+        urlopen.assert_not_called()
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert (tmp_path / other).read_bytes() == b"other"
+        assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize(
+        ("listed", "existing", "unlistable"),
+        [
+            # A name a filesystem that ignores case finds an entry by, in another case
+            # than the one the entry is listed in (the same file: listed with its inode
+            # number), whichever of the two is the checkpoint's.
+            ("Config.JSON", "config.json", False),
+            ("sub/CONFIG.json", "sub/config.json", False),
+            ("SUB/config.json", "sub/config.json", False),
+            ("config.json", "Config.JSON", False),
+            ("sub/config.json", "SUB/config.json", False),
+            # Listed with a trailing dot, which Windows drops.
+            ("config.json", "config.json.", False),
+            # In a directory that cannot be listed, it cannot be told apart.
+            ("TCWF25_X.TXT", "training_notes.txt", True),
+        ],
+    )
+    def test_a_name_listed_as_the_filesystem_reads_it_is_not_refused(
+        self, tmp_path: Path, listed: str, existing: str, unlistable: bool
+    ):
+        (tmp_path / existing).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / existing).write_bytes(b"old")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            if unlistable and path == tmp_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return names
+
+        with (
+            patch.object(Path, "stat", self._stat_reading(tmp_path, listed, existing)),
+            _listing(listing),
+        ):
+            destinations, _, found_files = _download._check_destinations(tmp_path, [listed])
+
+        assert destinations == {listed: Path(listed).parts}
+        assert found_files == {Path(listed).parts}
+
+    def test_a_name_listed_without_an_inode_number_is_not_refused(self, tmp_path: Path):
+        # Listed under the checkpoint's own spelling, which is enough: the number is
+        # only compared for a name listed in another case (Windows looks it up, and the
+        # lookup can fail).
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "config.json").write_bytes(b"old")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(name, None) for name in names]
+
+        with _listing(listing):
+            _, found_dirs, found_files = _download._check_destinations(
+                tmp_path, ["sub/config.json"]
+            )
+
+        assert set(found_dirs) == {("sub",)}
+        assert found_files == {("sub", "config.json")}
+
+    @pytest.mark.parametrize("first", ["README.md", "readme.md"])
+    def test_a_name_listed_with_another_spelling_of_it_is_not_refused(
+        self, tmp_path: Path, first: str
+    ):
+        # Both spellings are files of their own (on a filesystem that keeps case), in
+        # whichever order they are listed.
+        for spelling in ("README.md", "readme.md"):
+            (tmp_path / spelling).write_bytes(spelling.encode())
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return sorted(names, key=lambda name: name != first)
+
+        with _listing(listing):
+            _, _, found_files = _download._check_destinations(tmp_path, ["README.md"])
+
+        assert found_files == {("README.md",)}
+
+    @pytest.mark.parametrize(
+        ("listed", "existing"),
+        [
+            ("Tokenizer.json", "tokenizer.json"),
+            ("adapter_config.json", "ADAPTER_CONFIG.JSON"),
+            ("sub_directory/Tokenizer.json", "sub_directory/tokenizer.json"),
+            ("SUB_DIRECTORY/config.json", "sub_directory/config.json"),
+        ],
+    )
+    def test_a_name_listed_in_another_case_without_inode_numbers_is_not_refused(
+        self, tmp_path: Path, listed: str, existing: str
+    ):
+        # A FUSE filesystem that does not number the entries it lists, and numbers each
+        # name it is asked for afresh (smbnetfs), in front of an SMB server that does not
+        # keep the case of names (preserve case = no): the only name listed for the
+        # checkpoint's, in another case, finds an entry that looks the same.
+        (tmp_path / existing).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / existing).write_bytes(b"old")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(name, _FUSE_UNKNOWN_INO) for name in names]
+
+        with (
+            patch.object(Path, "stat", self._stat_reading(tmp_path, listed, existing)),
+            _listing(listing),
+        ):
+            destinations, _, found_files = _download._check_destinations(tmp_path, [listed])
+
+        assert destinations == {listed: Path(listed).parts}
+        assert found_files == {Path(listed).parts}
+
+    @pytest.mark.parametrize(
+        "differs",
+        [
+            *_COMPARED,
+            "listed twice",
+            "in Unicode only",
+            "with a trailing dot",
+            "listed with a number",
+            "found as unnumbered",
+            "cannot be looked up",
+        ],
+    )
+    def test_a_name_listed_in_another_case_without_inode_numbers_for_another_entry_is_refused(
+        self, tmp_path: Path, differs: str
+    ):
+        # Without inode numbers, the only name listed for KEY.json in another case counts
+        # only if the entry it finds looks the same in every way compared (another file
+        # rarely does), it is the only such name, it differs only in the case of ASCII
+        # letters (not as the Kelvin sign K differs from K, nor by a trailing dot that
+        # Windows and SMB servers read past), and nothing in the listing
+        # is numbered. A found entry whose own number is the one such listings use does
+        # not match them by it, and a listed name that cannot be looked up (gone since it
+        # was listed) matches nothing.
+        existing = {"in Unicode only": "\u212aey.json", "with a trailing dot": "key.json."}.get(
+            differs, "key.json"
+        )
+        (tmp_path / existing).write_bytes(b"old")
+        real_stat = Path.stat
+
+        def stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+            if self == tmp_path / existing and differs == "cannot be looked up":
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(self))
+            if self != tmp_path / "KEY.json":
+                return real_stat(self, follow_symlinks=follow_symlinks)
+            found = real_stat(tmp_path / existing, follow_symlinks=follow_symlinks)
+            if differs in _COMPARED:
+                return _Changed(found, **{differs: getattr(found, differs) + 1})
+            if differs == "found as unnumbered":
+                return _Changed(found, st_ino=_FUSE_UNKNOWN_INO, st_size=found.st_size + 1)
+            return found
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            number = 7 if differs == "listed with a number" else _FUSE_UNKNOWN_INO
+            listed = [_Listed(name, number) for name in names]
+            if differs == "listed twice":
+                listed.append(_Listed("Key.json", _FUSE_UNKNOWN_INO))
+            return listed
+
+        with patch.object(Path, "stat", stat), _listing(listing):
+            with pytest.raises(WeightsDownloadError, match="does not list it under that name"):
+                _download._check_destinations(tmp_path, ["KEY.json"])
+
+    @pytest.mark.parametrize(
+        ("alias", "victim", "planted"),
+        [
+            ("TRAINXYE.TXT", "training_notes.txt", "trainxye.txt"),
+            ("NOTESXUH/x.json", "notes_directory/x.json", "notesxuh/x.json"),
+        ],
+    )
+    def test_a_name_listed_in_another_case_without_inode_numbers_is_refused_if_others_look_the_same(
+        self, tmp_path: Path, alias: str, victim: str, planted: str
+    ):
+        # An SMB mangled name made with a letter (mangling char = X) finds *victim*, listed
+        # under its own name. The case variant of it planted next to it looks the same as
+        # the victim (which a filesystem that reports times in whole seconds, and the
+        # change time as the modification time, lets whoever owns a file arrange), but
+        # is not taken for it: so does the victim.
+        for rel in (victim, planted):
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_bytes(b"theirs")
+        victim_top, planted_top = (
+            tmp_path / Path(victim).parts[0],
+            tmp_path / Path(planted).parts[0],
+        )
+        stat_reading = self._stat_reading(tmp_path, alias, victim)
+
+        def stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+            return stat_reading(
+                victim_top if self == planted_top else self, follow_symlinks=follow_symlinks
+            )
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(name, _FUSE_UNKNOWN_INO) for name in names]
+
+        urls = {"a.json": "https://storage/a", alias: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", stat),
+            _listing(listing),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="does not list it under that name"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert f"only as {Path(planted).parts[0]!r}" in str(raised.value)
+        assert "another entry there looks the same" in str(raised.value)
+        urlopen.assert_not_called()
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert (tmp_path / planted).read_bytes() == b"theirs"
+        assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize(
+        ("alias", "victim", "planted"),
+        [
+            ("TRAINXYE.TXT", "training_notes.txt", "trainxye.txt"),
+            ("TRAINXYE.txt", "training_notes.txt", "TrainXye.txt"),
+            ("NOTESXUH/x.json", "notes_directory/x.json", "notesxuh/x.json"),
+        ],
+    )
+    def test_a_name_whose_entry_is_left_out_of_the_listing_is_not_taken_for_a_lookalike(
+        self, tmp_path: Path, alias: str, victim: str, planted: str
+    ):
+        # An SMB server set to hide what the user cannot write (hide unwriteable files)
+        # leaves the victim, made read-only, out of its listing, but finds it by its
+        # mangled name (mangling char = X). The only entry listed for that name, in
+        # another case, looks the same as the victim, and is not taken for it.
+        for rel in (victim, planted):
+            (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / rel).write_bytes(b"theirs")
+        victim_top, planted_top = (
+            tmp_path / Path(victim).parts[0],
+            tmp_path / Path(planted).parts[0],
+        )
+        stat_reading = self._stat_reading(tmp_path, alias, victim)
+
+        def stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+            return stat_reading(
+                victim_top if self == planted_top else self, follow_symlinks=follow_symlinks
+            )
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(n, _FUSE_UNKNOWN_INO) for n in names if path / n != victim_top]
+
+        urls = {"a.json": "https://storage/a", alias: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", stat),
+            _listing(listing),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="does not list it under that name"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert f"only as {Path(planted).parts[0]!r}" in str(raised.value)
+        urlopen.assert_not_called()
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert (tmp_path / planted).read_bytes() == b"theirs"
+        assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize(
+        ("listed", "existing"),
+        [
+            ("TRAIN_YE.TXT", "train_ye.txt"),
+            ("NOTES-UH/x.json", "notes-uh/x.json"),
+            ("sub/A_B", "sub/a_b"),
+            ("TRAINXYE.TXT", "trainxye.txt"),
+            ("README.md", "readme.md"),
+            ("SUB/config.json", "sub/config.json"),
+        ],
+    )
+    def test_a_name_shaped_like_an_8_3_name_is_refused_in_another_case_without_numbers(
+        self, tmp_path: Path, listed: str, existing: str
+    ):
+        # The entry it finds may well be the one listed in another case. But an SMB
+        # server reads a name of that shape as the longer name it stands for (mangling
+        # method = hash, where the mangling char can be a letter), and the entry listed
+        # under that name could be made to look the same as the case variant, or left
+        # out of the listing (hide unwriteable files).
+        (tmp_path / existing).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / existing).write_bytes(b"old")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(name, _FUSE_UNKNOWN_INO) for name in names]
+
+        with (
+            patch.object(Path, "stat", self._stat_reading(tmp_path, listed, existing)),
+            _listing(listing),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="does not list it under that name"
+            ) as raised:
+                _download._check_destinations(tmp_path, [listed])
+
+        assert "the shape of an 8.3 name" in str(raised.value)
+
+    def test_a_name_listed_in_another_case_without_inode_numbers_is_compared_as_it_is(
+        self, tmp_path: Path
+    ):
+        # A symlink there is compared as the symlink, not as the entry it points to.
+        (tmp_path / "target.json").write_bytes(b"target")
+        try:
+            (tmp_path / "key.json").symlink_to("target.json")
+        except OSError:
+            pytest.skip("cannot make symlinks here")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            return [_Listed(name, _FUSE_UNKNOWN_INO) for name in names]
+
+        with (
+            patch.object(Path, "stat", self._stat_reading(tmp_path, "KEY.json", "key.json")),
+            _listing(listing),
+        ):
+            _, _, found_files = _download._check_destinations(tmp_path, ["KEY.json"])
+
+        assert found_files == {("KEY.json",)}
+
+    @pytest.mark.parametrize(
+        ("name", "mangled"),
+        [
+            ("TRAIN_YE.TXT", True),
+            ("NOTES-UH", True),
+            ("A_B", True),
+            ("_", True),
+            ("ABCDE_GH.TXT", True),
+            ("AB.C_D.E", True),
+            ("A_B.T-T", True),
+            ("TRAINXYE.TXT", True),
+            ("README.md", True),
+            ("LICENSE", True),
+            ("ABCDEFGH", True),
+            ("ABCDE_GHI.TXT", False),
+            ("ABCDEFGHI", False),
+            ("A_B.TXTS", False),
+            ("config.json", False),
+            ("adapter_config.json", False),
+            (".a_b", False),
+        ],
+    )
+    def test_a_name_has_the_shape_of_an_8_3_name(self, name: str, mangled: bool):
+        # Eight characters at most before the last dot (one at least), and three at most
+        # after it.
+        assert _download._may_be_mangled(name) is mangled
+
+    @pytest.mark.parametrize(
+        ("entry", "looks", "listed"),
+        [
+            ("tokenizer.json", "the same", True),
+            ("tokenizer.json", "different", False),
+            ("tokenizer.json", "gone", False),
+            ("tokenizer.json", "not found", False),
+            ("tokenizer.json", "unreadable", False),
+            ("other.json", "the same", False),
+            ("other.json", "gone", True),
+            ("other.json", "not found", True),
+            ("other.json", "unreadable", False),
+        ],
+    )
+    def test_the_only_name_listed_in_another_case_must_find_the_only_entry_that_looks_the_same(
+        self, tmp_path: Path, entry: str, looks: str, listed: bool
+    ):
+        # Without inode numbers, Tokenizer.json counts as listed under tokenizer.json only
+        # if that finds an entry that looks the same as the one Tokenizer.json finds, and
+        # no other name listed does. One gone since it was listed (None, or not found) looks like
+        # nothing; one that cannot be looked up could look like anything.
+        (tmp_path / "a").write_bytes(b"a")
+        (tmp_path / "b").write_bytes(b"bb")
+        found, different = os.stat(tmp_path / "a"), os.stat(tmp_path / "b")
+        results: dict[str, os.stat_result | OSError | None] = {
+            "the same": found,
+            "different": different,
+            "gone": None,
+            "not found": FileNotFoundError(errno.ENOENT, "No such file or directory"),
+            "unreadable": OSError(errno.EIO, "Input/output error"),
+        }
+        looked_up = {"tokenizer.json": found, "other.json": different, entry: results[looks]}
+
+        def lstat(name: str) -> os.stat_result | None:
+            result = looked_up[name]
+            if isinstance(result, OSError):
+                raise result
+            return result
+
+        numbered: dict[str, int | None] = dict.fromkeys(looked_up, _FUSE_UNKNOWN_INO)
+        assert _download._lists_as(numbered, "Tokenizer.json", found, lstat) is listed
+
+    @pytest.mark.parametrize(
+        ("name", "listed", "own", "counts"),
+        [
+            ("tokenizer.json", {"Tokenizer.json": _FUSE_UNKNOWN_INO}, {"tokenizer.json"}, True),
+            ("tokenizer.json", {"Tokenizer.json": _FUSE_UNKNOWN_INO}, {"other.json"}, False),
+            ("tokenizer.json", {"Tokenizer.json": _FUSE_UNKNOWN_INO}, set(), False),
+            (
+                "tokenizer.json",
+                {"Tokenizer.json": _FUSE_UNKNOWN_INO, "TOKENIZER.json": _FUSE_UNKNOWN_INO},
+                {"tokenizer.json"},
+                False,
+            ),
+            ("tokenizer.json", {"Tokenizer.json": 7}, {"tokenizer.json"}, False),
+            ("readme.md", {"README.md": _FUSE_UNKNOWN_INO}, {"readme.md"}, False),
+            ("tokenizer.json", {"other.json": _FUSE_UNKNOWN_INO}, {"tokenizer.json"}, False),
+        ],
+    )
+    def test_a_name_this_download_moved_a_file_to_counts_as_listed_in_another_case(
+        self, tmp_path: Path, name: str, listed: dict[str, int], own: set[str], counts: bool
+    ):
+        # Under another spelling of a name this download has moved one of its files to
+        # (a checkpoint can list Tokenizer.json and tokenizer.json), a FUSE filesystem
+        # can still show the details of the entry it replaced: the only spelling listed,
+        # without numbers, counts whatever it finds, if the name has no 8.3 shape.
+        (tmp_path / "a").write_bytes(b"a")
+        (tmp_path / "b").write_bytes(b"bb")
+        found, different = os.stat(tmp_path / "a"), os.stat(tmp_path / "b")
+        numbered: dict[str, int | None] = dict(listed)
+        assert _download._lists_as(numbered, name, found, lambda _: different, own) is counts
+
+    def test_a_name_this_download_moved_a_file_to_is_replaced_in_another_case(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A checkpoint listing Tokenizer.json and tokenizer.json, downloaded again where
+        # case is ignored: Tokenizer.json replaces the file there first, after which
+        # tokenizer.json can still show the details of the file it replaced. It is this
+        # download's own file, and is replaced in turn.
+        (tmp_path / "tokenizer.json").write_bytes(b"old tokenizer")
+        (tmp_path / "config.json").write_bytes(b"old config")
+        urls = {
+            "Tokenizer.json": "https://storage/a",
+            "config.json": "https://storage/b",
+            "tokenizer.json": "https://storage/c",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {
+            "https://storage/a": b"upper",
+            "https://storage/b": b"new config",
+            "https://storage/c": b"lower",
+        }
+
+        with (
+            _patched(service_client, bodies),
+            _fuse_ignoring_case({tmp_path}, details_kept=True),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "tokenizer.json": b"lower",
+            "config.json": b"new config",
+        }
+
+    def test_a_name_moved_to_in_one_directory_is_not_taken_for_one_in_another(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Another process makes sub/TOKENIZER.JSON while the download runs, and another
+        # name for the same file there: the only spelling listed of sub/tokenizer.json
+        # does not find the only entry that looks the same, and that the download moved
+        # a file to tokenizer.json's spelling elsewhere does not make it its own. As
+        # another process is moving files in, the new file moved where there was none
+        # is left there, and named.
+        (tmp_path / "sub").mkdir()
+        urls = {"Tokenizer.json": "https://storage/a", "sub/tokenizer.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+
+        def someone_makes_it() -> None:
+            theirs = tmp_path / "sub" / "TOKENIZER.JSON"
+            if not theirs.exists():
+                theirs.write_bytes(b"theirs")
+                os.link(theirs, tmp_path / "sub" / "other.json")
+
+        with (
+            _patched(service_client, bodies, on_read=someone_makes_it),
+            _fuse_ignoring_case({tmp_path, tmp_path / "sub"}, details_kept=False),
+            pytest.raises(
+                WeightsDownloadError, match="was not there when the download started"
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "try again" in str(raised.value)
+        assert "left where there were none when the download started" in str(raised.value)
+        assert str(raised.value).endswith(": Tokenizer.json.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["Tokenizer.json", "sub"]
+        assert (tmp_path / "Tokenizer.json").read_bytes() == b"upper"
+        assert sorted(p.name for p in (tmp_path / "sub").iterdir()) == [
+            "TOKENIZER.JSON",
+            "other.json",
+        ]
+        assert (tmp_path / "sub" / "TOKENIZER.JSON").read_bytes() == b"theirs"
+        assert (tmp_path / "sub" / "other.json").read_bytes() == b"theirs"
+
+    @pytest.mark.parametrize("details_kept", [True, False])
+    def test_a_checkpoint_with_names_differing_only_in_case_is_refused_as_such(
+        self, tmp_path: Path, file_ops_mode: bool, details_kept: bool
+    ):
+        # Where case is ignored, the second name finds the file this download has just
+        # moved to the first. Trying again cannot help, and nothing is left behind.
+        urls = {"README.md": "https://storage/a", "readme.md": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+
+        with (
+            _patched(service_client, bodies),
+            _fuse_ignoring_case({tmp_path}, details_kept=details_kept),
+            pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "try again" not in str(raised.value)
+        assert "where this download has just moved another file of the checkpoint" in str(
+            raised.value
+        )
+        assert "Files already there were restored." in str(raised.value)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("listed", ["as made", "lower", "upper"])
+    @pytest.mark.parametrize("under", ["", "d/"])
+    def test_a_checkpoint_with_directories_differing_only_in_case_is_refused_as_such(
+        self, tmp_path: Path, file_ops_mode: bool, under: str, listed: str
+    ):
+        # Where case is ignored, sub cannot be made beside Sub, which this download has
+        # just made (in the output directory, or in a directory it has made there), and
+        # which the filesystem lists as it was made (exFAT) or in a case of its own, even
+        # as sub (an SMB share with "preserve case = no", lowntfs-3g with ignore_case):
+        # trying again cannot help, and no other process need be moving files in, so the
+        # move is undone, and the directories it made are removed.
+        (tmp_path / "A.json").write_bytes(b"old")
+        names = ("A.json", f"{under}Sub/a.json", f"{under}sub/b.json")
+        urls = {name: f"https://storage/{name}" for name in names}
+        service_client, _, _ = _clients(_urls_response(urls))
+        as_listed: Callable[[str], str] = {
+            "as made": str,
+            "lower": str.lower,
+            "upper": str.upper,
+        }[listed]
+        real_listdir = _Dir.listdir
+
+        def listdir(self: _Dir) -> list[str]:
+            names = real_listdir(self)
+            if self.path != tmp_path / under:
+                return names
+            return [as_listed(name) if name.lower() == "sub" else name for name in names]
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            _mkdir_ignoring_case(tmp_path / under) as refused,
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert refused == ["sub"]
+        listing = (
+            "lists it only as 'Sub'"
+            if listed == "as made"
+            else f"lists only {as_listed('Sub')!r} for it and 'Sub'"
+        )
+        assert (
+            f"{listing}, which this download has just made for another directory of the "
+            "checkpoint: the checkpoint has names that differ only in case" in str(raised.value)
+        )
+        assert "try again" not in str(raised.value)
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert (tmp_path / "A.json").read_bytes() == b"old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["A.json"]
+
+    def test_a_checkpoint_with_a_file_and_a_directory_differing_only_in_case_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, where original cannot be made because of the file Original, which this
+        # download has just moved in.
+        (tmp_path / "config.json").write_bytes(b"old")
+        names = ("Original", "config.json", "original/params.json")
+        urls = {name: f"https://storage/{name}" for name in names}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            _mkdir_ignoring_case(tmp_path) as refused,
+            pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert refused == ["original"]
+        assert (
+            "lists only 'Original' for it and another file of the checkpoint, which this "
+            "download has just moved there: the checkpoint has names that differ only in case"
+            in str(raised.value)
+        )
+        assert "try again" not in str(raised.value)
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json"]
+        assert (tmp_path / "config.json").read_bytes() == b"old"
+
+    def test_a_file_whose_name_finds_a_directory_made_for_its_case_twin_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, the other way round: Original, moved in first, is a directory this
+        # download has made, which the filesystem then finds for the file original.
+        (tmp_path / "config.json").write_bytes(b"old")
+        names = ("Original/params.json", "config.json", "original")
+        urls = {name: f"https://storage/{name}" for name in names}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            _fuse_ignoring_case({tmp_path}, details_kept=False),
+            pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (
+            "lists it only as 'Original', which this download has just made for another "
+            "directory of the checkpoint" in str(raised.value)
+        )
+        assert "is a directory" not in str(raised.value)
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json"]
+        assert (tmp_path / "config.json").read_bytes() == b"old"
+
+    @pytest.mark.parametrize("error", ["out of descriptors", "interrupt"])
+    def test_a_directory_made_but_not_yet_opened_is_removed_too(
+        self, tmp_path: Path, file_ops_mode: bool, error: str
+    ):
+        # The move fails as it opens d, which it has just made, before d is checked.
+        (tmp_path / "a.json").write_bytes(b"old")
+        urls = {"a.json": "https://storage/a", "d/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_subdir = _Dir.subdir
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if name == "d" and self.path == tmp_path:
+                if error == "interrupt":
+                    raise KeyboardInterrupt
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), str(self.path / name))
+            return real_subdir(self, name, listable=listable)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new", "https://storage/b": b"new"}),
+            patch.object(_Dir, "subdir", subdir),
+            pytest.raises(KeyboardInterrupt if error == "interrupt" else WeightsDownloadError),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+
+    def test_a_directory_removed_since_the_check_fails_the_move_with_try_again(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # d was there when the destinations were checked (made by another download of
+        # the checkpoint, say, which has failed and removed it since): trying again helps.
+        (tmp_path / "a.json").write_bytes(b"old")
+        (tmp_path / "d").mkdir()
+        urls = {"a.json": "https://storage/a", "d/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        def another_download_removes_d() -> None:
+            with suppress(FileNotFoundError):
+                (tmp_path / "d").rmdir()
+
+        with (
+            _patched(
+                service_client,
+                {"https://storage/a": b"new", "https://storage/b": b"new"},
+                on_read=another_download_removes_d,
+            ),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Removed by another process while the download ran; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+
+    @pytest.mark.parametrize("meanwhile", ["nothing", "file added", "replaced"])
+    def test_an_undone_move_removes_the_directories_it_made_if_still_its_own_and_empty(
+        self, tmp_path: Path, file_ops_mode: bool, meanwhile: str
+    ):
+        # The move fails as b.json is moved into d/e, which it made with d: once a.json
+        # is restored, both are removed, but not one another process has put a file in
+        # (d), or put another directory in place of (e, which it renamed to f).
+        (tmp_path / "a.json").write_bytes(b"old")
+        urls = {"a.json": "https://storage/a", "d/e/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name.startswith("file-") and dst_name == "b.json":
+                if meanwhile == "file added":
+                    (tmp_path / "d" / "theirs.json").write_bytes(b"theirs")
+                elif meanwhile == "replaced":
+                    (tmp_path / "d" / "e").rename(tmp_path / "d" / "f")
+                    (tmp_path / "d" / "e").mkdir()
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new", "https://storage/b": b"new"}),
+            patch.object(_Dir, "move", move),
+            pytest.raises(WeightsDownloadError, match="Permission denied") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        left = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        assert (
+            left
+            == {
+                "nothing": ["a.json"],
+                "file added": ["a.json", "d", "d/theirs.json"],
+                "replaced": ["a.json", "d", "d/e", "d/f"],
+            }[meanwhile]
+        )
+
+    @pytest.mark.parametrize("failure", ["error", "interrupt"])
+    def test_an_interrupt_as_made_directories_are_removed_keeps_the_originals_left(
+        self, tmp_path: Path, file_ops_mode: bool, failure: str, caplog: pytest.LogCaptureFixture
+    ):
+        # As above, where another process has replaced the new a.json, so its original
+        # stays in staging, which does not list it (an SMB server set to hide unwriteable
+        # files leaves it out of its listings), and an interrupt comes as d is removed
+        # (after an error, or after an interrupt too): the cleanup still keeps the
+        # original and the manifest that says what it is, and the log says where.
+        (tmp_path / "a.json").write_bytes(b"old")
+        urls = {"a.json": "https://storage/a", "d/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_listdir, real_rmdir = _Dir.move, _Dir.listdir, _Dir._rmdir
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name.startswith("file-") and dst_name == "b.json":
+                (tmp_path / "theirs").write_bytes(b"theirs")
+                os.replace(tmp_path / "theirs", tmp_path / "a.json")
+                if failure == "interrupt":
+                    raise KeyboardInterrupt
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            names = real_listdir(self)
+            if self.path.parent != tmp_path:
+                return names
+            return [name for name in names if not name.startswith("backup-")]
+
+        def rmdir(self: _Dir, name: str) -> None:
+            if name == "d":
+                raise KeyboardInterrupt
+            real_rmdir(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new", "https://storage/b": b"new"}),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "listdir", listdir),
+            patch.object(_Dir, "_rmdir", rmdir),
+            caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.glob(".*.download")
+        assert (staging / "backup-0").read_bytes() == b"old"
+        assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "a.json"
+        assert (tmp_path / "a.json").read_bytes() == b"theirs"
+        warned = [r.getMessage() for r in caplog.records if "Interrupted while" in r.getMessage()]
+        assert len(warned) == 1
+        assert (
+            f"kept in {staging} (manifest.json there lists them): a.json as backup-0" in warned[0]
+        )
+
+    def test_a_directory_refused_where_its_directory_cannot_be_listed_is_taken_as_made(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, but listing the output directory to see why sub cannot be made fails
+        # (an EIO from a network filesystem, say): another process may have made it.
+        (tmp_path / "A.json").write_bytes(b"old")
+        urls = {name: f"https://storage/{name}" for name in ("A.json", "Sub/a.json", "sub/b.json")}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_listdir = _Dir.listdir
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            _mkdir_ignoring_case(tmp_path) as refused,
+        ):
+
+            def listdir(self: _Dir) -> list[str]:
+                if self.path == tmp_path and refused:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(self.path))
+                return real_listdir(self)
+
+            with (
+                patch.object(_Dir, "listdir", listdir),
+                pytest.raises(
+                    WeightsDownloadError,
+                    match="Created by another process while the download ran; try again",
+                ) as raised,
+            ):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert refused == ["sub"]
+        assert "differ only in case" not in str(raised.value)
+        assert "left where there were none when the download started" in str(raised.value)
+        assert (tmp_path / "A.json").read_bytes() == b"new"
+        assert (tmp_path / "Sub" / "a.json").read_bytes() == b"new"
+
+    @pytest.mark.parametrize(
+        ("made", "path", "kind"),
+        [
+            ("sub", "sub/b.json", "directory"),
+            ("sub/inner", "sub/inner/b.json", "directory"),
+            ("sub", "sub/inner/b.json", "directory"),
+            ("sub", "sub/b.json", "file"),
+        ],
+    )
+    def test_a_directory_made_since_the_check_fails_the_move_before_anything_is_moved(
+        self, tmp_path: Path, file_ops_mode: bool, made: str, path: str, kind: str
+    ):
+        # Another download of the checkpoint, its turn taken first, has made a directory
+        # (sub, or inner in a sub that was there, or sub and inner in it) and moved its
+        # files in since this one checked the destinations, or another process
+        # has made a file by that name: this one fails before moving anything, and leaves
+        # no copy of the checkpoint behind.
+        (tmp_path / "a.json").write_bytes(b"old")
+        if made == "sub/inner":
+            (tmp_path / "sub").mkdir()
+        urls = {"a.json": "https://storage/a", path: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        def another_download_moves_in() -> None:
+            if not (tmp_path / made).exists():
+                if kind == "file":
+                    (tmp_path / made).write_bytes(b"theirs")
+                else:
+                    (tmp_path / path).parent.mkdir(parents=True)
+                    (tmp_path / path).write_bytes(b"theirs")
+                (tmp_path / "a.json").write_bytes(b"theirs")
+
+        with (
+            _patched(
+                service_client,
+                {"https://storage/a": b"new", "https://storage/b": b"new"},
+                on_read=another_download_moves_in,
+            ),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Created by another process while the download ran; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert str(raised.value).endswith("Files already there were restored.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "sub"]
+        assert (tmp_path / "a.json").read_bytes() == b"theirs"
+        if kind == "file":
+            assert (tmp_path / made).read_bytes() == b"theirs"
+        else:
+            files = [p for p in (tmp_path / "sub").rglob("*") if p.is_file()]
+            assert files == [tmp_path / path]
+            assert (tmp_path / path).read_bytes() == b"theirs"
+
+    @pytest.mark.parametrize("made", ["sub", "Sub"])
+    def test_a_directory_another_process_makes_as_files_are_moved_in_leaves_the_move(
+        self, tmp_path: Path, file_ops_mode: bool, made: str
+    ):
+        # Made once a file has been moved in, as another download of the checkpoint that
+        # does not take turns makes it, in either case where case is ignored: that one
+        # may rely on the files this one has moved in.
+        (tmp_path / "a.json").write_bytes(b"old")
+        urls = {"a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if name.startswith("file-") and dst_name == "a.json":
+                (tmp_path / made).mkdir()
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new", "https://storage/b": b"new"}),
+            patch.object(_Dir, "move", move),
+            _mkdir_ignoring_case(tmp_path),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Created by another process while the download ran; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.glob(".*.download")
+        assert str(raised.value).endswith(
+            "these new files were left in place, as another process may be moving files "
+            "there too (another download of the checkpoint may have moved its own there, "
+            f"which this one replaced), and the originals they replaced are kept in {staging} "
+            "(manifest.json there lists them): a.json as backup-0" + _TO_FINISH
+        )
+        assert (tmp_path / "a.json").read_bytes() == b"new"
+        assert (staging / "backup-0").read_bytes() == b"old"
+        assert list((tmp_path / made).iterdir()) == []
+
+    @pytest.mark.parametrize("theirs", ["before", "after"])
+    def test_a_move_left_as_it_is_names_only_the_new_files_it_left_in_place(
+        self, tmp_path: Path, file_ops_mode: bool, theirs: str, caplog: pytest.LogCaptureFixture
+    ):
+        # As above, where another download moved its a.json in where there was none,
+        # before this one moved it aside and its own in (left in place, the other's kept
+        # in staging), or replaced this one's a.json, which had replaced an original,
+        # with its own (the original is kept in staging, and no new file of this one's is
+        # left there).
+        if theirs == "after":
+            (tmp_path / "a.json").write_bytes(b"old")
+        urls = {"a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_mkdir = _Dir._mkdir
+
+        def another_download_moves_in_first() -> None:
+            if theirs == "before" and not (tmp_path / "a.json").exists():
+                (tmp_path / "a.json").write_bytes(b"theirs")
+
+        def mkdir(self: _Dir, name: str, mode: int) -> None:
+            # Once this download has moved its a.json in, as it is to make sub.
+            if name == "sub":
+                if theirs == "after":
+                    (tmp_path / "theirs").write_bytes(b"theirs")
+                    os.replace(tmp_path / "theirs", tmp_path / "a.json")
+                (tmp_path / "sub").mkdir()
+            real_mkdir(self, name, mode)
+
+        with (
+            _patched(
+                service_client,
+                {"https://storage/a": b"new", "https://storage/b": b"new"},
+                on_read=another_download_moves_in_first,
+            ),
+            patch.object(_Dir, "_mkdir", mkdir),
+            caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Created by another process while the download ran; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "Interrupted" not in caplog.text  # The error names the originals.
+        (staging,) = tmp_path.glob(".*.download")
+        kept = f"kept in {staging} (manifest.json there lists them): a.json as backup-0"
+        if theirs == "before":
+            assert str(raised.value).endswith(
+                "these new files were left in place, as another process may be moving "
+                "files there too (another download of the checkpoint may have moved its own "
+                f"there, which this one replaced), and the originals they replaced are {kept}"
+                + _TO_FINISH
+            )
+            assert (tmp_path / "a.json").read_bytes() == b"new"
+            assert (staging / "backup-0").read_bytes() == b"theirs"
+        else:
+            assert str(raised.value).endswith(
+                f"The move was not entirely undone: the originals are {kept}" + _TO_FINISH
+            )
+            assert (tmp_path / "a.json").read_bytes() == b"theirs"
+            assert (staging / "backup-0").read_bytes() == b"old"
+        assert list((tmp_path / "sub").iterdir()) == []
+
+    @pytest.mark.parametrize("under", ["", "d/"])
+    def test_a_directory_another_process_makes_beside_one_in_another_case_is_not_taken_for_it(
+        self, tmp_path: Path, file_ops_mode: bool, under: str
+    ):
+        # Where case is kept apart: this download makes Sub (beside it, or in another
+        # directory), and another process sub, which is not a name this filesystem reads
+        # as Sub, though it differs only in case.
+        urls = {f"{under}Sub/a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if name.startswith("file-") and dst_name == "a.json":
+                (tmp_path / "sub").mkdir()
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new", "https://storage/b": b"new"}),
+            patch.object(_Dir, "move", move),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Created by another process while the download ran; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "differ only in case" not in str(raised.value)
+        assert str(raised.value).endswith(f": {under}Sub/a.json.")
+        assert (tmp_path / under / "Sub" / "a.json").read_bytes() == b"new"
+        assert list((tmp_path / "sub").iterdir()) == []
+
+    def test_a_move_left_as_it_is_keeps_the_directories_it_made(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, where another download of the checkpoint has moved the b.json this
+        # one moved into d, which it made, aside (to move its own in) when this one fails:
+        # d is left, empty, for that one to move its file into.
+        urls = {"d/b.json": "https://storage/b", "e/c.json": "https://storage/c"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir(self: _Dir, name: str, mode: int) -> None:
+            if name == "e":
+                (tmp_path / "d" / "b.json").rename(tmp_path / "held-aside")
+                (tmp_path / "e").mkdir()
+            real_mkdir(self, name, mode)
+
+        with (
+            _patched(service_client, {"https://storage/b": b"new", "https://storage/c": b"new"}),
+            patch.object(_Dir, "_mkdir", mkdir),
+            pytest.raises(
+                WeightsDownloadError,
+                match="Created by another process while the download ran; try again",
+            ),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        left = sorted(p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*"))
+        assert left == ["d", "e", "held-aside"]
+
+    def test_a_name_another_process_made_in_another_case_is_refused_with_advice(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Another download of the checkpoint, through a filesystem that does not keep
+        # the case of names, has moved its README.md in, listed as readme.md: a name of
+        # 8.3 shape is never matched by case alone, so this one is refused at the move.
+        service_client, _, _ = _clients(_urls_response({"README.md": "https://storage/a"}))
+
+        def someone_makes_it() -> None:
+            if not (tmp_path / "readme.md").exists():
+                (tmp_path / "readme.md").write_bytes(b"theirs")
+
+        with (
+            _patched(service_client, {"https://storage/a": b"mine"}, on_read=someone_makes_it),
+            _fuse_ignoring_case({tmp_path}, details_kept=False),
+            pytest.raises(
+                WeightsDownloadError, match="was not there when the download started"
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "only as 'readme.md', which does not show that it is the same file" in str(
+            raised.value
+        )
+        assert (
+            "download into an empty directory, one download at a time; otherwise, try again"
+            in str(raised.value)
+        )
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["readme.md"]
+        assert (tmp_path / "readme.md").read_bytes() == b"theirs"
+
+    def test_a_refusal_whose_directory_cannot_be_listed_again_says_to_try_again(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, but listing the directory for the other spellings fails (an EIO
+        # from a network filesystem, say): the refusal stands, without them.
+        service_client, _, _ = _clients(_urls_response({"README.md": "https://storage/a"}))
+        real_listdir = _Dir.listdir
+        made = threading.Event()
+
+        def someone_makes_it() -> None:
+            if not (tmp_path / "readme.md").exists():
+                (tmp_path / "readme.md").write_bytes(b"theirs")
+            made.set()
+
+        def listdir(self: _Dir) -> list[str]:
+            if self.path == tmp_path and made.is_set():
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(self.path))
+            return real_listdir(self)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"mine"}, on_read=someone_makes_it),
+            _fuse_ignoring_case({tmp_path}, details_kept=False),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(
+                WeightsDownloadError,
+                match="was not there when the download started, and its directory does "
+                "not list it under that name; try again",
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "only as" not in str(raised.value)
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["readme.md"]
+        assert (tmp_path / "readme.md").read_bytes() == b"theirs"
+
+    def test_names_differing_only_in_case_are_not_called_so_unless_listed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Where case is ignored, the second name finds the file this download has just
+        # moved to the first, but the directory, listed again for the refusal, does not
+        # list it (a stale listing, say): nothing shows the checkpoint's names collide,
+        # so the refusal says to try again, as for one another download made, and the
+        # new file is left in place.
+        urls = {"README.md": "https://storage/a", "readme.md": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+        real_listdir = _Dir.listdir
+
+        def listdir(self: _Dir) -> list[str]:
+            names = real_listdir(self)
+            if self.path == tmp_path:
+                return [name for name in names if name.lower() != "readme.md"]
+            return names
+
+        with (
+            _patched(service_client, bodies),
+            _fuse_ignoring_case({tmp_path}, details_kept=False),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(
+                WeightsDownloadError, match="does not list it under that name; try again"
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "differ only in case" not in str(raised.value)
+        assert "left where there were none when the download started" in str(raised.value)
+        assert str(raised.value).endswith(": README.md.")
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["README.md"]
+        assert (tmp_path / "README.md").read_bytes() == b"upper"
+
+    @pytest.mark.parametrize("missing", ["sub", "sub/a.json"])
+    def test_a_name_listed_only_when_listed_again_is_downloaded(
+        self, tmp_path: Path, file_ops_mode: bool, missing: str
+    ):
+        # Made after its directory was first listed (by another process, or seen late
+        # through a network filesystem's cached listing): listed afresh before refusing.
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.json").write_bytes(b"old")
+        where = (tmp_path / missing).parent
+        listed: list[Path] = []
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            listed.append(path)
+            if path == where and listed.count(path) == 1:
+                return [name for name in names if name != Path(missing).name]
+            return names
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        checked: list[Path] = []
+
+        def destinations_checked() -> None:
+            if not checked:
+                checked.extend(listed)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}, on_read=destinations_checked),
+            _listing(listing),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert checked.count(where) == 2
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"new"
+
+    def test_a_staging_directory_is_named_as_leftovers_are_recognized(
+        self, tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+    ):
+        # The name refused in checkpoints and pointed out after an interrupted download.
+        with _Dir.open(tmp_path) as root:
+            root.new_staging_subdir().close()
+        (made,) = tmp_path.iterdir()
+        assert _download._STAGING_NAME.fullmatch(made.name)
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert f"holds {made.name}, which look like the staging directories" in caplog.text
+
+    @pytest.mark.parametrize("where", ["", "sub/"])
+    @pytest.mark.parametrize("named", [".0123456789abcdef.download", ".0123456789ABCDEF.DOWNLOAD"])
+    @pytest.mark.parametrize("one_gone_first", [False, True])
+    def test_a_staging_directory_under_another_name_is_refused_before_downloading(
+        self, tmp_path: Path, where: str, named: str, one_gone_first: bool
+    ):
+        # Any other name that the filesystem resolves to a leftover staging directory
+        # (one like DOWNLO~1 is refused by its characters: see above), where it gives that
+        # name the same inode number and the directory it is in can be listed. Its own
+        # name is read regardless of case, as a checkpoint's names are, and one listed
+        # before it that is gone by the time it is looked at does not hide it.
+        leftover = tmp_path / where / named
+        leftover.mkdir(parents=True)
+        (leftover / "backup-0").write_bytes(b"original")
+        (tmp_path / where / "alias").mkdir()
+        real_stat = Path.stat
+
+        def stat_resolving_the_alias(self: Path, *, follow_symlinks: bool = True) -> Any:
+            if self.name == "alias":
+                self = self.with_name(leftover.name)
+            return real_stat(self, follow_symlinks=follow_symlinks)
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            if one_gone_first and path == leftover.parent:
+                return [".0000000000000000.download", *names]
+            return names
+
+        urls = {"a.json": "https://storage/a", f"{where}alias/backup-0": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", stat_resolving_the_alias),
+            _listing(listing),
+        ):
+            with pytest.raises(WeightsDownloadError, match=r"staging directory .* another name"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert (leftover / "backup-0").read_bytes() == b"original"
+        assert not (tmp_path / "a.json").exists()
+
+    def test_a_symlink_named_like_a_staging_directory_does_not_stand_for_its_target(
+        self, tmp_path: Path
+    ):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / ".0123456789abcdef.download").symlink_to("sub")
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+
+        with _patched(service_client, {"https://storage/a": b"new"}):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"new"
+
+    @pytest.mark.parametrize("failure", ["listing", "entry"])
+    def test_a_directory_that_cannot_be_searched_for_staging_directories_is_downloaded_into(
+        self, tmp_path: Path, failure: str
+    ):
+        # Looking for staging directories under other names is a precaution: a directory
+        # that cannot be listed, or an entry that is gone by the time it is looked at,
+        # does not stop the download.
+        (tmp_path / "sub" / "inner").mkdir(parents=True)
+        (tmp_path / "sub" / "inner" / "a.json").write_bytes(b"old")
+
+        def listing(path: Path, names: list[str]) -> list[Any]:
+            if path == tmp_path / "sub":
+                if failure == "listing":
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return [*names, ".0123456789abcdef.download"]
+            return names
+
+        service_client, _, _ = _clients(_urls_response({"sub/inner/a.json": "https://storage/a"}))
+
+        with _patched(service_client, {"https://storage/a": b"new"}), _listing(listing):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "sub" / "inner" / "a.json").read_bytes() == b"new"
+
+    def test_a_name_that_finds_another_file_once_its_own_is_aside_is_not_moved_onto(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # TRAIN_YE.TXT is a file an earlier download put there; training_notes.txt, made
+        # since, is given TRAIN_YE.TXT as its mangled name by an SMB server with "mangling
+        # method = hash" and "mangling char = _". Once the real TRAIN_YE.TXT is moved
+        # aside, the server reads the name as training_notes.txt, and a move onto it
+        # would replace that file.
+        (tmp_path / "TRAIN_YE.TXT").write_bytes(b"planted")
+        (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+        real_lstat, real_move = _Dir.lstat, _Dir.move
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return real_lstat(self, read(self, name))
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, read(dst, dst_name))
+
+        urls = {"a.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+        ):
+            with pytest.raises(WeightsDownloadError, match="finds another file") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "training_notes.txt").read_bytes() == b"theirs"
+        assert not (tmp_path / "a.json").exists()
+        # It cannot be put back where the name finds another file: kept in staging.
+        (staging,) = tmp_path.glob(".*.download")
+        assert f"kept in {staging}" in str(raised.value)
+        assert "TRAIN_YE.TXT as backup-0" in str(raised.value)
+        assert (staging / "backup-0").read_bytes() == b"planted"
+
+    @pytest.mark.parametrize("backups_listed", [True, False])
+    def test_a_file_made_as_it_is_moved_in_is_not_replaced(
+        self, tmp_path: Path, file_ops_mode: bool, backups_listed: bool
+    ):
+        # By another process, or another entry the filesystem reads the name as (an SMB
+        # server with "mangling method = hash" reads a mangled name as the long name it
+        # stands for, once a file has that name), after the move's own lookup, when
+        # nothing at b.json is moved aside: the download fails, and both are kept. As
+        # another download of the checkpoint may rely on it, the new a.json is left in
+        # place, and the original kept in staging, also when staging does not list it
+        # (an SMB server set to hide unwriteable files leaves it out of its listings).
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move, real_listdir = _Dir.move, _Dir.listdir
+
+        def listdir(self: _Dir) -> list[str]:
+            names = real_listdir(self)
+            if backups_listed or self.path.parent != tmp_path:
+                return names
+            return [name for name in names if not name.startswith("backup-")]
+
+        def made_as_b_is_moved_in(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            try:
+                real_move(self, name, dst, dst_name)
+            finally:
+                if name == "b.json" and not (tmp_path / "b.json").exists():
+                    (tmp_path / "b.json").write_bytes(b"theirs")
+
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", made_as_b_is_moved_in),
+            patch.object(_Dir, "listdir", listdir),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match=r"b\.json finds another file or directory"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.glob(".*.download")
+        assert str(raised.value).endswith(
+            "these new files were left in place, as another process may be moving files "
+            "there too (another download of the checkpoint may have moved its own there, "
+            f"which this one replaced), and the originals they replaced are kept in {staging} "
+            "(manifest.json there lists them): a.json as backup-0" + _TO_FINISH
+        )
+        assert (tmp_path / "a.json").read_bytes() == b"new"
+        assert (staging / "backup-0").read_bytes() == b"old"
+        assert (tmp_path / "b.json").read_bytes() == b"theirs"
+        assert sorted(p.name for p in tmp_path.iterdir()) == [staging.name, "a.json", "b.json"]
+        assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "a.json"
+
+    @pytest.mark.parametrize("later_fails", [False, True])
+    def test_a_file_made_under_its_name_while_downloading_is_replaced_as_one_there(
+        self, tmp_path: Path, file_ops_mode: bool, later_fails: bool
+    ):
+        # Listed under its name, as one another download of the checkpoint makes is: it is
+        # moved aside and replaced, and put back if the download fails after all.
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move = _Dir.move
+
+        def someone_makes_b() -> None:
+            if not (tmp_path / "b.json").exists():
+                (tmp_path / "b.json").write_bytes(b"theirs")
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if later_fails and dst_name == "c.json":
+                raise OSError(errno.EIO, "Input/output error")
+            real_move(self, name, dst, dst_name)
+
+        urls = {f"{n}.json": f"https://storage/{n}" for n in "abc"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {f"https://storage/{n}": b"new" for n in "abc"}
+
+        with (
+            _patched(service_client, bodies, on_read=someone_makes_b),
+            patch.object(_Dir, "move", move),
+        ):
+            if later_fails:
+                with pytest.raises(WeightsDownloadError, match="Files already there were restored"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        expected = (
+            {"a.json": b"old", "b.json": b"theirs"}
+            if later_fails
+            else {"a.json": b"new", "b.json": b"new", "c.json": b"new"}
+        )
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
+
+    def test_a_file_made_under_another_spelling_of_its_name_is_replaced_as_one_there(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # On a filesystem that ignores case, b.json finds B.JSON, made while the download
+        # ran (by another download of a checkpoint that spells it so, or by this one, of
+        # one that lists both): listed with the inode number found, it is replaced.
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_lstat, real_move = _Dir.lstat, _Dir.move
+        made: list[bool] = []
+
+        def read(directory: _Dir, name: str) -> str:
+            there = (tmp_path / "B.JSON").exists()
+            return "B.JSON" if directory.path == tmp_path and name == "b.json" and there else name
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return real_lstat(self, read(self, name))
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+
+        def someone_makes_b() -> None:
+            if not made:
+                made.append(True)
+                (tmp_path / "B.JSON").write_bytes(b"theirs")
+
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies, on_read=someone_makes_b),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert made
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "a.json": b"new",
+            "b.json": b"new",
+        }
+
+    def test_two_overlapping_downloads_of_the_same_checkpoint_both_succeed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The second starts after the first has checked its destinations and finishes
+        # first: the first then finds the files the second put where there were none.
+        urls = {
+            "README.md": "https://storage/r",
+            "adapter_config.json": "https://storage/c",
+            "adapter_model.safetensors": "https://storage/m",
+        }
+        service_client, _, _ = _clients(_urls_response(urls), _urls_response(urls))
+        bodies = {
+            "https://storage/r": b"readme",
+            "https://storage/c": b"cfg",
+            "https://storage/m": b"w" * 100,
+        }
+        started: list[bool] = []
+
+        def other_download() -> None:
+            if not started:
+                started.append(True)
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        with _patched(service_client, bodies, on_read=other_download):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert started
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted(urls)
+        assert (tmp_path / "README.md").read_bytes() == b"readme"
+
+    @pytest.mark.parametrize("cause", ["another name", "cannot be listed"])
+    def test_a_file_made_while_downloading_that_is_not_listed_under_its_name_is_not_replaced(
+        self, tmp_path: Path, file_ops_mode: bool, cause: str
+    ):
+        # training_notes.txt, made while the download runs, is given TRAIN_YE.TXT as its
+        # mangled name by an SMB server with "mangling method = hash" and "mangling char
+        # = _": the name now finds it, though its directory does not list it under that
+        # name. Moving it aside and the new file in would replace it. Nor is a file taken
+        # for one listed under its name where the directory cannot be listed.
+        real_lstat, real_move = _Dir.lstat, _Dir.move
+        victim = "training_notes.txt" if cause == "another name" else "TRAIN_YE.TXT"
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return real_lstat(self, read(self, name))
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+
+        def victim_writes() -> None:
+            if not (tmp_path / victim).exists():
+                (tmp_path / victim).write_bytes(b"theirs")
+
+        def list_numbered(directory: Path | int) -> dict[str, int | None] | None:
+            return None
+
+        urls = {"a.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies, on_read=victim_writes),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+            patch.object(
+                _download,
+                "_list_numbered",
+                list_numbered if cause == "cannot be listed" else _download._list_numbered,
+            ),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="was not there when the download"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "; try again" in str(raised.value)
+        assert (tmp_path / victim).read_bytes() == b"theirs"
+        assert sorted(p.name for p in tmp_path.iterdir()) == [victim]
+
+    def test_a_file_there_before_whose_name_finds_another_entry_later_is_not_replaced(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # TRAIN_YE.TXT is a file of its own when the download starts, and is deleted
+        # while it runs: an SMB server with "mangling method = hash" and "mangling char =
+        # _" then reads the name as training_notes.txt, which it stands for. Its directory
+        # does not list that under the name, so it is not moved aside and replaced.
+        (tmp_path / "TRAIN_YE.TXT").write_bytes(b"planted")
+        (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+        real_lstat, real_move = _Dir.lstat, _Dir.move
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return real_lstat(self, read(self, name))
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+
+        def planted_is_deleted() -> None:
+            (tmp_path / "TRAIN_YE.TXT").unlink(missing_ok=True)
+
+        urls = {"a.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies, on_read=planted_is_deleted),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="no longer lists it under that name"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "; try again" in str(raised.value)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "training_notes.txt": b"theirs"
+        }
+
+    @pytest.mark.parametrize("fails", ["once", "twice", "not permitted"])
+    def test_a_file_there_before_is_replaced_only_if_its_directory_lists_it_again(
+        self, tmp_path: Path, file_ops_mode: bool, fails: str
+    ):
+        # Listed again just before it is moved aside: an error (from a network
+        # filesystem, say) is tried once more, then refuses. A directory that cannot be
+        # read is not checked, as when the download started.
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_scan_numbered = _download._scan_numbered
+        downloading: list[bool] = []
+        failed: list[bool] = []
+
+        def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+            if downloading and len(failed) < (2 if fails == "twice" else 1):
+                failed.append(True)
+                if fails == "not permitted":
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                raise OSError(errno.EIO, "Input/output error")
+            return real_scan_numbered(directory)
+
+        urls = {"a.json": "https://storage/a"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(
+                service_client,
+                {"https://storage/a": b"new"},
+                on_read=lambda: downloading.append(True),
+            ),
+            patch.object(_download, "_scan_numbered", scan_numbered),
+        ):
+            if fails == "twice":
+                with pytest.raises(
+                    WeightsDownloadError, match="no longer lists it under that name"
+                ):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert failed
+        expected = b"old" if fails == "twice" else b"new"
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": expected}
+
+    def test_a_file_there_before_is_replaced_though_its_directory_cannot_be_listed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Only a file that was not there when the download started must be listed under
+        # its name to be replaced where its directory cannot be read.
+        (tmp_path / "a.json").write_bytes(b"old")
+
+        def list_numbered(directory: Path | int) -> dict[str, int | None] | None:
+            return None
+
+        urls = {"a.json": "https://storage/a"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_download, "_list_numbered", list_numbered),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"new"}
+
+    def test_a_directory_lists_an_entry_under_another_spelling_by_its_inode_number(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        (tmp_path / "README.md").write_bytes(b"readme")
+        (tmp_path / "other.md").write_bytes(b"other")
+        with _Dir.open(tmp_path) as directory:
+            found, other = directory.lstat("README.md"), directory.lstat("other.md")
+            assert found is not None and other is not None
+            assert directory.lists("README.md", found, existed=False)
+            assert directory.lists("readme.md", found, existed=False)
+            assert not directory.lists("readme.md", other, existed=False)
+            assert not directory.lists("missing.md", found, existed=False)
+
+    def test_a_directory_that_lists_no_inode_numbers_lists_an_entry_that_looks_the_same(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Under the only name listed for it in another case, if no other entry there
+        # looks the same.
+        (tmp_path / "tokenizer.json").write_bytes(b"tokenizer")
+        (tmp_path / "other.json").write_bytes(b"other")
+        real_scan_numbered = _download._scan_numbered
+
+        def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+            numbered: dict[str, int | None] = dict.fromkeys(
+                real_scan_numbered(directory), _FUSE_UNKNOWN_INO
+            )
+            return numbered
+
+        with (
+            _Dir.open(tmp_path) as directory,
+            patch.object(_download, "_scan_numbered", scan_numbered),
+        ):
+            found, other = directory.lstat("tokenizer.json"), directory.lstat("other.json")
+            assert found is not None and other is not None
+            assert directory.lists("Tokenizer.json", found, existed=False)
+            assert not directory.lists("Tokenizer.json", other, existed=False)
+            assert directory.lists("Tokenizer.json", other, existed=False, own={"tokenizer.json"})
+            assert not directory.lists("README.json", found, existed=False)
+
+    def test_a_path_that_is_not_a_directory_or_is_gone_cannot_be_listed(self, tmp_path: Path):
+        (tmp_path / "file").write_bytes(b"x")
+        assert _download._list_numbered(tmp_path / "file") is None
+        assert _download._list_numbered(tmp_path / "gone") is None
+
+    def test_a_directory_is_listed_as_it_is_held(self, tmp_path: Path, file_ops_mode: bool):
+        # Through its descriptor, even once another directory has taken its name; with
+        # paths, as whatever has its name.
+        (tmp_path / "d").mkdir()
+        (tmp_path / "d" / "a.json").write_bytes(b"a")
+        with _Dir.open(tmp_path / "d") as directory:
+            found = directory.lstat("a.json")
+            assert found is not None
+            (tmp_path / "d").rename(tmp_path / "e")
+            (tmp_path / "d").mkdir()
+            assert directory.lists("a.json", found, existed=False) is file_ops_mode
+
+    def test_a_directory_swapped_in_as_a_file_is_moved_aside_is_put_back(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move = _Dir.move
+
+        def directory_appears_just_before_the_move(
+            self: _Dir, name: str, dst: _Dir, dst_name: str
+        ) -> None:
+            # After the move's own check, the user replaces the file with a directory.
+            if dst_name.startswith("backup-"):
+                (tmp_path / "a.json").unlink()
+                (tmp_path / "a.json").mkdir()
+                (tmp_path / "a.json" / "keep.txt").write_bytes(b"mine")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", directory_appears_just_before_the_move),
+        ):
+            with pytest.raises(WeightsDownloadError, match="is a directory"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json" / "keep.txt").read_bytes() == b"mine"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_new_files_that_cannot_be_removed_are_reported(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "b.bin").write_bytes(b"old weights")
+        real_move = _Dir.move
+
+        def move_failing_onto_new_b(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.bin" and name.startswith("file-"):
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+
+        real_unlink = _Dir.unlink
+
+        def unlink_refused(self: _Dir, name: str) -> None:
+            if name == "a.json":
+                raise PermissionError("in use")
+            real_unlink(self, name)
+
+        bodies = {"https://storage/a": b"{}", "https://storage/b": b"new weights"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move_failing_onto_new_b),
+            patch.object(_Dir, "unlink", unlink_refused),
+            patch.object(_Dir, "remove_staging"),
+        ):
+            with pytest.raises(WeightsDownloadError) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        message = str(raised.value)
+        assert "these new files could not be removed: a.json" in message
+        assert "originals" not in message
+        assert (tmp_path / "b.bin").read_bytes() == b"old weights"
+
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            {},
+            {"run1/results.json": b"mine"},
+            # Named like what the download puts in staging.
+            {"file-0": b"mine"},
+            {"backup-0": b"mine"},
+        ],
+        ids=["empty", "with-files", "staged-name", "backup-name"],
+    )
+    def test_a_directory_renamed_to_the_staging_name_is_not_deleted(
+        self, tmp_path: Path, file_ops_mode: bool, contents: dict[str, bytes]
+    ):
+        if not file_ops_mode and sys.platform == "win32":
+            pytest.skip("Windows cannot rename a directory while a file in it is open")
+        (tmp_path / "private").mkdir()
+        for rel, data in contents.items():
+            (tmp_path / "private" / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / "private" / rel).write_bytes(data)
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        swapped: list[str] = []
+
+        def swap_staging_for_private() -> None:
+            # Someone else who can write the output directory parks the live staging
+            # directory and renames the user's directory to its name.
+            if not swapped:
+                (staging,) = tmp_path.glob(".*.download")
+                staging.rename(tmp_path / ".parked")
+                (tmp_path / "private").rename(staging)
+                swapped.append(staging.name)
+
+        with _patched(
+            service_client, {"https://storage/a": b"x"}, on_read=swap_staging_for_private
+        ):
+            if file_ops_mode:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                # Staged files are found by path there, so they are lost with the swap.
+                with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / swapped[0]).is_dir()
+        for rel, data in contents.items():
+            assert (tmp_path / swapped[0] / rel).read_bytes() == data
+        if file_ops_mode:
+            assert (tmp_path / "a.bin").read_bytes() == b"x"
+            assert list((tmp_path / ".parked").iterdir()) == []
+        else:
+            # Nothing from the user's directory was taken for the download.
+            assert not (tmp_path / "a.bin").exists()
+
+    @pytest.mark.parametrize("keep_backups", [False, True])
+    def test_staging_is_removed_whatever_case_the_filesystem_gives_its_names(
+        self, tmp_path: Path, file_ops_mode: bool, keep_backups: bool
+    ):
+        # An SMB server set not to keep the case of names (default case = upper) stores
+        # them in its own.
+        names = ["BACKUP-0", "FILE-1", "MANIFEST.JSON"]
+        with _Dir.open(tmp_path) as root, root.new_staging_subdir() as staging:
+            for name in names:
+                (staging.path / name).write_bytes(b"x")
+            root.remove_staging(staging, keep_backups=keep_backups)
+
+        if keep_backups:
+            (left,) = tmp_path.iterdir()
+            assert sorted(p.name for p in left.iterdir()) == names
+        else:
+            assert list(tmp_path.iterdir()) == []
+
+    def test_the_manifest_is_removed_last_whatever_case_the_filesystem_gives_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        removed: list[str] = []
+        real_unlink = _Dir.unlink
+
+        def listdir(self: _Dir) -> list[str]:
+            return ["MANIFEST.JSON", "FILE-0", "BACKUP-0"]
+
+        def unlink(self: _Dir, name: str) -> None:
+            removed.append(name)
+            real_unlink(self, name)
+
+        with _Dir.open(tmp_path) as root, root.new_staging_subdir() as staging:
+            for name in listdir(staging):
+                (staging.path / name).write_bytes(b"x")
+            with patch.object(_Dir, "listdir", listdir), patch.object(_Dir, "unlink", unlink):
+                root.remove_staging(staging, keep_backups=False)
+
+        assert removed[-1] == "MANIFEST.JSON"
+        assert sorted(removed) == ["BACKUP-0", "FILE-0", "MANIFEST.JSON"]
+
+    @pytest.mark.parametrize("named", [False, True])
+    def test_staging_holding_an_original_left_out_of_its_listing_is_kept(
+        self, tmp_path: Path, file_ops_mode: bool, named: bool
+    ):
+        # An SMB server set to hide what the user cannot write leaves a read-only
+        # original moved aside out of the listing: named as one a failed move could not
+        # put back, it is looked up, and the manifest that says what it is is kept.
+        real_listdir = _Dir.listdir
+
+        def listdir(self: _Dir) -> list[str]:
+            return [name for name in real_listdir(self) if name != "backup-0"]
+
+        with _Dir.open(tmp_path) as root, root.new_staging_subdir() as staging:
+            for name in ("backup-0", "file-1", "manifest.json"):
+                (staging.path / name).write_bytes(b"x")
+            with (
+                patch.object(_Dir, "listdir", listdir),
+                nullcontext() if named else pytest.raises(OSError),
+            ):
+                # Not named, it is left (as is the directory, which is not empty).
+                root.remove_staging(
+                    staging, keep_backups=True, backups=["backup-0"] if named else []
+                )
+            left = sorted(p.name for p in staging.path.iterdir())
+
+        assert left == (["backup-0", "file-1", "manifest.json"] if named else ["backup-0"])
+
+    def test_a_directory_swapped_in_before_staging_is_opened_is_not_used(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        (tmp_path / "private").mkdir()
+        (tmp_path / "private" / "notes.txt").write_bytes(b"mine")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                # Another user exchanges the new directory with one of the user's.
+                (tmp_path / name).rename(tmp_path / "swap")
+                (tmp_path / "private").rename(tmp_path / name)
+                (tmp_path / "swap").rename(tmp_path / "private")
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        (swapped,) = tmp_path.glob(".*.download")
+        assert sorted(p.name for p in swapped.iterdir()) == ["notes.txt"]
+        assert (swapped / "notes.txt").read_bytes() == b"mine"
+
+    def test_an_empty_directory_with_another_owner_is_not_used_for_staging(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_fstat = os.fstat
+
+        def files_owned_by_someone_else(fd: int) -> os.stat_result:
+            # Same as staging in an empty directory someone else swapped in and owns:
+            # the probe file gets another owner than the directory.
+            found = real_fstat(fd)
+            if not stat.S_ISREG(found.st_mode):
+                return found
+            fields = list(found)
+            fields[4] = found.st_uid + 1  # st_uid
+            return os.stat_result(fields)
+
+        with _patched(service_client, {"https://storage/a": b"x"}) as urlopen:
+            with patch.object(_download.os, "fstat", files_owned_by_someone_else):
+                with pytest.raises(WeightsDownloadError, match="was replaced"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        # The directory was its own, so it is removed again.
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_open_directory_swapped_in_for_staging_is_made_private(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        tmp_path = tmp_path / "out"
+        tmp_path.mkdir()
+        tmp_path.chmod(0o755)  # Not setgid, even where the base temporary directory is.
+        (tmp_path / "incoming").mkdir()
+        (tmp_path / "incoming").chmod(0o777)
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir = _Dir._mkdir
+        modes: list[int] = []
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                # The user's own empty, world-writable directory takes the name.
+                (tmp_path / name).rename(tmp_path / "swap")
+                (tmp_path / "incoming").rename(tmp_path / name)
+                (tmp_path / "swap").rename(tmp_path / "incoming")
+
+        def record_staging_mode() -> None:
+            (staging,) = tmp_path.glob(".*.download")
+            modes.append(staging.stat().st_mode & 0o777)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}, on_read=record_staging_mode),
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert modes and set(modes) == {0o700}
+        assert (tmp_path / "a.bin").read_bytes() == b"x"
+
+    def test_staging_moved_out_of_the_output_dir_before_the_check_is_not_used(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        out, elsewhere = tmp_path / "out", tmp_path / "elsewhere"
+        out.mkdir()
+        elsewhere.mkdir()
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_subdir = _Dir.subdir
+
+        def subdir_then_move_away(self: _Dir, name: str, **kwargs: bool) -> _Dir:
+            opened = real_subdir(self, name, **kwargs)
+            if name.endswith(".download"):
+                (out / name).rename(elsewhere / name)
+            return opened
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "subdir", subdir_then_move_away),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert list(out.iterdir()) == []
+
+    def test_a_junction_inside_the_output_dir_is_refused_before_downloading(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"weights/w.bin": "https://storage/w"}))
+        (tmp_path / "weights").mkdir()
+        real_stat = Path.stat
+
+        def weights_is_a_junction(self: Path, *, follow_symlinks: bool = True) -> object:
+            result = real_stat(self, follow_symlinks=follow_symlinks)
+            if self.name != "weights" or follow_symlinks:
+                return result
+            # How Windows reports a directory junction: a directory, with a reparse tag.
+            return MagicMock(
+                st_mode=result.st_mode, st_dev=result.st_dev, st_reparse_tag=0xA0000003
+            )
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", weights_is_a_junction),
+        ):
+            with pytest.raises(WeightsDownloadError, match="symlink or junction"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+
+    def test_a_directory_swapped_for_a_junction_is_not_followed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if file_ops_mode:
+            pytest.skip("junctions exist only where the path fallback is used (Windows)")
+        (tmp_path / "weights").mkdir()
+        service_client, _, _ = _clients(_urls_response({"weights/w.bin": "https://storage/w"}))
+        real_stat = Path.stat
+        swapped = False
+
+        def swap_weights_for_a_junction() -> None:
+            nonlocal swapped
+            swapped = True
+
+        def weights_is_a_junction_once_swapped(
+            self: Path, *, follow_symlinks: bool = True
+        ) -> object:
+            result = real_stat(self, follow_symlinks=follow_symlinks)
+            if not swapped or self.name != "weights" or follow_symlinks:
+                return result
+            return MagicMock(
+                st_mode=result.st_mode, st_dev=result.st_dev, st_reparse_tag=0xA0000003
+            )
+
+        with (
+            _patched(
+                service_client, {"https://storage/w": b"new"}, on_read=swap_weights_for_a_junction
+            ),
+            patch.object(Path, "stat", weights_is_a_junction_once_swapped),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert list((tmp_path / "weights").iterdir()) == []
+
+    def test_an_interrupt_just_after_a_new_file_moves_in_is_rolled_back(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move = _Dir.move
+
+        def interrupted_after_moving_in_b(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == "b.bin":
+                raise KeyboardInterrupt
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", interrupted_after_moving_in_b),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_staging_cleanup_deletes_only_what_the_download_put_there(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        def something_else_appears_in_staging() -> None:
+            (staging,) = tmp_path.glob(".*.download")
+            (staging / "notes.txt").write_bytes(b"not the download's")
+
+        with _patched(
+            service_client, {"https://storage/a": b"x"}, on_read=something_else_appears_in_staging
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"x"
+        (staging,) = tmp_path.glob(".*.download")
+        assert sorted(p.name for p in staging.iterdir()) == ["notes.txt"]
+
+    def test_a_file_that_appears_at_a_destination_during_a_failed_move_is_left_alone(
+        self, tmp_path: Path
+    ):
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_move = _Dir.move
+
+        def other_file_appears_then_move_fails(
+            self: _Dir, name: str, dst: _Dir, dst_name: str
+        ) -> None:
+            if dst_name == "a.json" and name.startswith("file-"):
+                (tmp_path / "a.json").write_bytes(b"someone else's")
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", other_file_appears_then_move_fails),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"someone else's"
+
+    def test_originals_survive_when_staging_disappears_before_the_move(self, tmp_path: Path):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.bin").write_bytes(b"original")
+        service_client, _, _ = _clients(_urls_response({"sub/a.bin": "https://storage/a"}))
+
+        def user_clears_staging() -> None:
+            for staging in tmp_path.glob(".*.download"):
+                for entry in staging.iterdir():
+                    entry.unlink()
+                staging.rmdir()
+
+        with _patched(service_client, {"https://storage/a": b"new"}, on_read=user_clears_staging):
+            with pytest.raises(WeightsDownloadError, match="Failed to"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "sub" / "a.bin").read_bytes() == b"original"
+
+    @pytest.mark.parametrize("when", ["later", "at-once"])
+    def test_an_original_removed_from_staging_is_reported_not_called_restored(
+        self, tmp_path: Path, when: str
+    ):
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        (tmp_path / "a.json").write_bytes(b"old")
+        real_move = _Dir.move
+
+        def remove_backup() -> None:
+            (backup,) = tmp_path.glob(".*.download/backup-0")
+            backup.unlink()
+
+        def backup_removed_then_move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "a.json" and name.startswith("file-"):
+                if when == "later":
+                    remove_backup()
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+            if when == "at-once" and dst_name.startswith("backup-"):
+                remove_backup()  # Before the download looks at it.
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", backup_removed_then_move_fails),
+        ):
+            with pytest.raises(WeightsDownloadError, match="removed from it") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "were restored" not in str(raised.value)
+
+    @pytest.mark.parametrize("failures", [1, 100], ids=["once", "every-time"])
+    def test_an_original_that_cannot_be_looked_up_once_moved_aside_is_not_lost(
+        self, tmp_path: Path, failures: int
+    ):
+        (tmp_path / "a.bin").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_lstat = _Dir.lstat
+        left = [failures]
+
+        def lstat_fails(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and left[0]:
+                left[0] -= 1
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "lstat", lstat_fails),
+        ):
+            with pytest.raises(WeightsDownloadError) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        if failures == 1:
+            assert "were restored" in str(raised.value)
+            assert (tmp_path / "a.bin").read_bytes() == b"old"
+            assert not list(tmp_path.glob(".*.download"))
+        else:
+            assert "were restored" not in str(raised.value)
+            assert "a.bin as backup-0" in str(raised.value)
+            (backup,) = tmp_path.glob(".*.download/backup-0")
+            assert backup.read_bytes() == b"old"
+
+    @pytest.mark.parametrize(
+        "error", [errno.EIO, errno.ENOENT], ids=["eio", "enoent-then-later-failure"]
+    )
+    @pytest.mark.parametrize(
+        "staging",
+        ["private", "private-renumbered", "shared", "shared-renumbered", "shared-theirs"],
+    )
+    def test_a_move_aside_reported_failed_that_took_effect_is_undone(
+        self, tmp_path: Path, file_ops_mode: bool, error: int, staging: str
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, a name in staging may not be this download's")
+        # A network filesystem that lost the reply to a rename it did (EIO), or that
+        # retried it (ENOENT the second time). One that did not see the rename (sshfs)
+        # gives the name a new inode number. The original can belong to another user
+        # (a file a teammate wrote into a shared output dir).
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def lost_reply(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+            if dst_name == "backup-0":
+                raise OSError(error, os.strerror(error))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "backup-0" and found is not None and staging.endswith("-renumbered"):
+                values = list(found)
+                values[1] += 1000  # st_ino
+                return os.stat_result(values)
+            if name in ("a.json", "backup-0") and found is not None and staging.endswith("-theirs"):
+                values = list(found)
+                values[4] += 1  # st_uid
+                return os.stat_result(values)
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path) if staging.startswith("shared") else nullcontext(),
+            patch.object(_Dir, "move", lost_reply),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "b.json").read_bytes() == b"old-b"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
+
+    @pytest.mark.parametrize(
+        "planted", ["dir", "dir-private", "file", "file-after-check", "file-new"]
+    )
+    def test_an_entry_put_under_the_backup_name_is_not_taken_for_the_original(
+        self, tmp_path: Path, planted: str
+    ):
+        # Where staging could not be made private (fixed modes), someone else in its
+        # group puts an entry under the name the original is to be moved aside to.
+        # Where it is private, an entry of another type is not taken for it either.
+        if planted != "file-new":
+            (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                if planted.startswith("dir"):
+                    (dst.path / dst_name).mkdir()  # The original cannot replace it.
+                else:
+                    (dst.path / dst_name).write_bytes(b"theirs")
+                    if planted == "file":
+                        # A failure that moved nothing (a rename over a file succeeds).
+                        raise OSError(errno.EIO, os.strerror(errno.EIO))
+                    if planted == "file-after-check":
+                        # The original taken away after it was looked up: ENOENT.
+                        (self.path / name).unlink()
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "backup-0" and found is not None and planted.startswith("file"):
+                return _resembling(found, found, uid=1)  # Theirs.
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        # The original taken away: the new file is left in its place.
+        gone = planted == "file-after-check"
+        with (
+            _patched(service_client, bodies),
+            nullcontext() if planted == "dir-private" else _shared_staging(tmp_path),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(
+                WeightsDownloadError,
+                match="left in place of originals" if gone else "were restored",
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "kept" not in str(raised.value)
+        if planted in ("dir", "dir-private", "file"):
+            assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        elif gone:
+            assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        else:
+            assert not (tmp_path / "a.json").exists()
+
+    @pytest.mark.parametrize("differs", ["owner", "nothing-cross-device"])
+    def test_an_entry_that_only_resembles_the_original_is_not_taken_for_it(
+        self, tmp_path: Path, differs: str
+    ):
+        # In a staging directory others can write to, an entry under the backup name
+        # with the original's inode number and type: made by someone else, or, behind a
+        # layer that shows one device for several (bindfs), the same, where the rename
+        # failed because the original is on another filesystem, which no lost reply
+        # can cause.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        original = os.lstat(tmp_path / "a.json")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                (dst.path / dst_name).write_bytes(b"theirs")
+                if differs == "nothing-cross-device":
+                    raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+                (self.path / name).unlink()  # The rename then fails with ENOENT.
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "backup-0" and found is not None:
+                return _resembling(found, original, uid=1 if differs == "owner" else 0)
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "kept" not in str(raised.value)
+        if differs == "nothing-cross-device":
+            assert "were restored" in str(raised.value)
+            assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        else:
+            # The original taken away: the new file is left in its place.
+            assert "left in place of originals" in str(raised.value)
+            assert (tmp_path / "a.json").read_bytes() == b"new-a"
+
+    def test_staging_is_taken_to_be_shared_only_if_its_mode_lets_others_write_to_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        for mode, shared in [(0o700, False), (0o750, False), (0o770, True), (0o703, True)]:
+            staging.chmod(mode)
+            with _Dir.open(staging) as directory:
+                assert _others_can_change(directory) is shared, oct(mode)
+        # Where its mode cannot be read, others are taken to be able to.
+        assert _others_can_change(_Dir(staging, -1, None))
+
+    @pytest.mark.parametrize(
+        ("mode", "staging_mode", "another_group", "refused"),
+        [
+            (0o755, 0o770, False, True),
+            (0o750, 0o777, False, True),
+            (0o701, 0o777, False, True),
+            (0o1777, 0o770, False, True),
+            (0o705, 0o770, True, True),
+            (0o757, 0o770, False, True),
+            (0o757, 0o777, False, True),
+            (0o757, 0o770, True, True),
+            (0o771, 0o777, False, True),
+            (0o700, 0o770, False, False),
+            (0o700, 0o777, True, False),
+            (0o1700, 0o777, False, False),
+            (0o770, 0o770, True, False),
+            (0o770, 0o777, False, False),
+            (0o770, 0o770, False, False),
+            (0o757, 0o757, False, False),
+            (0o777, 0o770, False, False),
+            (0o777, 0o770, True, False),
+            (0o777, 0o777, False, False),
+        ],
+        ids=[
+            "readable",
+            "searchable-by-its-group",
+            "searchable-by-others",
+            "sticky",
+            "searchable-by-others-staging-another-group",
+            "writable-by-others-not-its-group",
+            "writable-by-others-not-staging-group",
+            "writable-by-others-not-its-group-staging-another-group",
+            "writable-by-its-group-searchable-by-others",
+            "private",
+            "private-staging-another-group",
+            "private-and-sticky",
+            "writable-by-its-group-staging-another-group",
+            "writable-by-its-group-others-cannot-enter",
+            "writable-by-its-group",
+            "writable-by-others",
+            "writable-by-everyone",
+            "writable-by-everyone-and-staging-group",
+            "both-writable-by-everyone",
+        ],
+    )
+    def test_staging_others_can_change_is_used_only_where_they_can_replace_files_anyway(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        mode: int,
+        staging_mode: int,
+        another_group: bool,
+        refused: bool,
+    ):
+        # Whoever can change the staging directory could change the originals moved
+        # aside into it, which matters only where they cannot replace the files in the
+        # output dir themselves, and can reach the staging directory: search the output
+        # dir. A member of the output dir's group is judged by its group bits, whatever
+        # its bits for others allow.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        group = _not_our_group() if another_group else None
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _shared_staging(out, mode, staging_mode=staging_mode, staging_group=group),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="keeps the modes it is given"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.json").read_bytes() == (b"old-a" if refused else b"new-a")
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+
+    def test_a_staged_file_given_a_new_number_is_moved_into_place_with_descriptors(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A filesystem that numbers a file afresh once it has forgotten it (sshfs, under
+        # memory pressure). With paths, another directory can have taken staging's name
+        # by then, so the staged file must still be the one downloaded.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_lstat = _Dir.lstat
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "file-0" and found is not None:
+                values = list(found)
+                values[1] += 1000  # st_ino
+                return os.stat_result(values)
+            return found
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            if file_ops_mode:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises(WeightsDownloadError, match=r"removed or replaced.*restored"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == (b"new-a" if file_ops_mode else b"old-a")
+        assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+
+    def test_a_staged_file_given_a_new_number_is_taken_out_again_when_interrupted(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Renumbered after it was downloaded (sshfs, under memory pressure), a file with
+        # no original is interrupted just after it is moved into place.
+        if not file_ops_mode:
+            pytest.skip("with paths, a renumbered staged file is not moved into place")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_download_file, real_move, real_lstat = (
+            _download._download_file,
+            _Dir.move,
+            _Dir.lstat,
+        )
+        downloaded: set[int] = set()
+
+        def download_file(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            identity = real_download_file(*args, **kwargs)
+            assert identity is not None
+            downloaded.add(identity[1])
+            return identity
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if found is not None and found.st_ino in downloaded:
+                values = list(found)
+                values[1] += 1000  # st_ino, wherever the file is now.
+                return os.stat_result(values)
+            return found
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == "b.bin":
+                raise KeyboardInterrupt
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+
+    @pytest.mark.parametrize("error", [errno.EIO, errno.ENOENT], ids=["eio", "enoent"])
+    @pytest.mark.parametrize("staging", ["private", "shared"])
+    def test_a_move_back_reported_failed_that_took_effect_counts_as_restored(
+        self, tmp_path: Path, file_ops_mode: bool, error: int, staging: str
+    ):
+        # The reply to the rename that moves the original back was lost (EIO), or the
+        # rename was retried (ENOENT). The original is in place, and gone from staging,
+        # though with a descriptor a lookup still finds it there (sshfs keeps what it had
+        # cached when a rename fails). With paths, a failed rename is taken at its word.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        cached: dict[str, os.stat_result | None] = {}
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            if name == "backup-0" and file_ops_mode:
+                cached[name] = real_lstat(self, name)
+            real_move(self, name, dst, dst_name)
+            if name == "backup-0":
+                raise OSError(error, os.strerror(error))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return cached[name] if name in cached else real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path) if staging == "shared" else nullcontext(),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert ("were restored" in str(raised.value)) is file_ops_mode
+        assert "kept" not in str(raised.value)
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "b.json").read_bytes() == b"old-b"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
+
+    @pytest.mark.parametrize("max_open", [32, 3])
+    def test_existing_directories_are_held_open_while_the_files_download(
+        self, tmp_path: Path, file_ops_mode: bool, max_open: int
+    ):
+        # A filesystem that numbers a directory afresh once it has forgotten it (sshfs,
+        # exfat-fuse) does not forget one held open, so it still looks like the
+        # directory that was checked when the files are moved into it. With fewer
+        # descriptors than holding them all needs (at MAX_OPEN 3, _Tree also needs one
+        # for new/, which files go into first), the first in the order the files are
+        # moved in are.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub" / "deeper").mkdir(parents=True)
+        (tmp_path / "sub" / "b.json").write_bytes(b"old-b")
+        (tmp_path / "zzz").mkdir()
+        urls = {
+            "sub/deeper/a.json": "https://storage/a",
+            "sub/b.json": "https://storage/b",
+            "new/c.json": "https://storage/c",
+            "zzz/d.json": "https://storage/d",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        first = {_identity(os.lstat(tmp_path / d)) for d in ["sub", "sub/deeper"]}
+        last = _identity(os.lstat(tmp_path / "zzz"))
+        real_download_file = _download._download_file
+        held_while_downloading: list[tuple[bool, bool]] = []
+
+        def download_file(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            open_now = _open_directories()
+            held_while_downloading.append((first <= open_now, last in open_now))
+            return real_download_file(*args, **kwargs)
+
+        bodies = {
+            "https://storage/a": b"new-a",
+            "https://storage/b": b"new-b",
+            "https://storage/c": b"new-c",
+            "https://storage/d": b"new-d",
+        }
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(_download._Tree, "MAX_OPEN", max_open),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_while_downloading == [(True, max_open > 3)] * 4
+        assert not (first | {last}) & _open_directories()
+        assert (tmp_path / "sub" / "deeper" / "a.json").read_bytes() == b"new-a"
+        assert (tmp_path / "sub" / "b.json").read_bytes() == b"new-b"
+        assert (tmp_path / "new" / "c.json").read_bytes() == b"new-c"
+        assert (tmp_path / "zzz" / "d.json").read_bytes() == b"new-d"
+
+    @pytest.mark.parametrize(
+        ("new_file", "held"),
+        [
+            ("a/f.json", ["d0", "d1", "d2"]),
+            ("a/b/c/f.json", ["d0"]),
+            ("z/a/b/f.json", ["d0", "d1", "d2", "d3"]),
+        ],
+    )
+    def test_directories_held_open_are_still_held_when_files_are_moved_into_them(
+        self, tmp_path: Path, file_ops_mode: bool, new_file: str, held: list[str]
+    ):
+        # Only as many are held as leave _Tree room, at each directory files go into,
+        # for those on the way there and those held that it has not reached yet. So none
+        # is closed to make room before the files are moved into it, whether new
+        # directories come first or last, and _Tree stays within MAX_OPEN.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        dirs = ["d0", "d1", "d2", "d3"]
+        for d in dirs:
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "w.bin").write_bytes(b"old")
+        urls = {new_file: "https://storage/new"}
+        urls.update({f"{d}/w.bin": f"https://storage/{d}" for d in dirs})
+        service_client, _, _ = _clients(_urls_response(urls))
+        existing = {d: _identity(os.lstat(tmp_path / d)) for d in dirs}
+        real_subdir, real_download_file = _Dir.subdir, _download._download_file
+        real_used = _download._Tree._used
+        held_while_downloading: list[list[str]] = []
+        held_when_reached: dict[str, bool] = {}
+        most_open = [0]
+
+        def used(self: Any, rel: tuple[str, ...]) -> _Dir:
+            directory = real_used(self, rel)
+            most_open[0] = max(most_open[0], len(self._open) + len(self._held))
+            return directory
+
+        def download_file(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            open_now = _open_directories()
+            held_while_downloading.append([d for d, i in existing.items() if i in open_now])
+            return real_download_file(*args, **kwargs)
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if len(held_while_downloading) == len(urls) and name in existing:
+                held_when_reached[name] = existing[name] in _open_directories()
+            return real_subdir(self, name, listable=listable)
+
+        bodies = {f"https://storage/{key}": key.encode() for key in ["new", *dirs]}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_download._Tree, "MAX_OPEN", 4),
+            patch.object(_download._Tree, "_used", used),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_while_downloading == [held] * 5
+        assert held_when_reached == {d: d in held for d in dirs}
+        assert most_open[0] <= 4
+        assert (tmp_path / new_file).read_bytes() == b"new"
+        for d in dirs:
+            assert (tmp_path / d / "w.bin").read_bytes() == d.encode()
+
+    @pytest.mark.parametrize(
+        ("existing", "files", "max_open", "failing", "held"),
+        [
+            # A chain deeper than MAX_OPEN: as many as _Tree has descriptors for.
+            (["a", "a/b", "a/b/c"], ["a/b/c/f.json"], 2, None, ["a", "a/b"]),
+            # Held only until _Tree first gets to it, not until the last files below it.
+            (["a", "a/x"], ["a/f.json", "a/x/g.json"], 2, None, ["a", "a/x"]),
+            # Room _Tree needs only once it has got to a directory is not that one's.
+            (["a"], ["a/f.json", "b/c/d/e/g.json"], 4, None, ["a"]),
+            # One that cannot be opened takes no room.
+            (["x", "y"], ["a/f.json", "x/f.json", "y/f.json"], 2, "x", ["y"]),
+        ],
+    )
+    def test_which_existing_directories_are_held_open(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        existing: list[str],
+        files: list[str],
+        max_open: int,
+        failing: str | None,
+        held: list[str],
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        for d in existing:
+            (tmp_path / d).mkdir(parents=True, exist_ok=True)
+        urls = {f: f"https://storage/{f}" for f in files}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_held_open, real_subdir = _download._held_open, _Dir.subdir
+        held_open: list[list[str]] = []
+        failed: list[str] = []
+
+        @contextmanager
+        def recorded_held_open(*args: Any) -> Iterator[dict[tuple[str, ...], _Dir]]:
+            with real_held_open(*args) as directories:
+                held_open.append(["/".join(rel) for rel in directories])
+                yield directories
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if name == failing and not failed:
+                failed.append(name)
+                raise PermissionError(errno.EACCES, "Permission denied", str(self.path / name))
+            return real_subdir(self, name, listable=listable)
+
+        bodies = {url: f.encode() for f, url in urls.items()}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_held_open", recorded_held_open),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_download._Tree, "MAX_OPEN", max_open),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_open == [held]
+        assert failed == ([failing] if failing else [])
+        for f in files:
+            assert (tmp_path / f).read_bytes() == f.encode()
+
+    def test_an_interrupt_once_the_staging_directory_is_made_leaves_nothing(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A signal that comes in while the staging directory is made is raised at the
+        # next point Python checks for one: the next call, once it has returned.
+        (tmp_path / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        made: list[_Dir] = []
+
+        def profile(frame: Any, event: str, arg: Any) -> None:
+            if made and event in ("call", "c_call"):
+                sys.setprofile(None)
+                raise KeyboardInterrupt
+            if event == "return" and frame.f_code.co_name == "new_staging_subdir":
+                made.append(arg)
+
+        with _patched(service_client, {"https://storage/a": b"new"}):
+            sys.setprofile(profile)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            finally:
+                sys.setprofile(None)
+
+        assert len(made) == 1
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        if file_ops_mode:
+            assert made[0]._identity not in _open_directories()
+
+    @pytest.mark.parametrize("later_ones_fail", [False, True])
+    def test_an_interrupt_while_directories_are_closed_still_closes_the_rest(
+        self, tmp_path: Path, file_ops_mode: bool, later_ones_fail: bool
+    ):
+        # And it is the interrupt that is raised, whatever closing the rest does.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        dirs = ["d0", "d1", "d2", "d3"]
+        for d in dirs:
+            (tmp_path / d).mkdir()
+        urls = {f"{d}/w.bin": f"https://storage/{d}" for d in dirs}
+        service_client, _, _ = _clients(_urls_response(urls))
+        identities = {_identity(os.lstat(tmp_path / d)) for d in dirs}
+        real_close, real_tree_close = _Dir.close, _download._Tree.close
+        closing: list[bool] = []
+        interrupted: list[bool] = []
+
+        def tree_close(self: Any) -> None:
+            closing.append(True)
+            real_tree_close(self)
+
+        def close(self: _Dir) -> None:
+            # The first of them closed when the download ends is interrupted; from then
+            # on, closing them fails, also in whatever cleans up after that.
+            identity = self._identity
+            real_close(self)
+            if closing and identity in identities:
+                if not interrupted:
+                    interrupted.append(True)
+                    raise KeyboardInterrupt
+                if later_ones_fail:
+                    raise OSError(errno.EIO, "Input/output error")
+
+        bodies = {f"https://storage/{d}": d.encode() for d in dirs}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download._Tree, "close", tree_close),
+            patch.object(_Dir, "close", close),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert interrupted
+        assert not identities & _open_directories()
+
+    def test_an_interrupt_while_directories_are_closed_leaves_at_most_one_open(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # At each point where Python takes one once the directories start to be closed: as
+        # a function is entered, as a call into C returns and (from Python 3.12, through
+        # sys.monitoring) as a loop jumps back. The one being closed may be lost, but no
+        # others.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        monitoring = getattr(sys, "monitoring", None)
+        tool = None
+        if monitoring is not None:
+            tool = next((i for i in range(6) if monitoring.get_tool(i) is None), None)
+        tree_close, dir_close = _download._Tree.close.__code__, _Dir.close.__code__
+        closing_code = {tree_close, _download._close_all.__code__}
+        dirs = ["d0", "d1", "d2", "d3"]
+        jumps_seen = False
+        point = 0
+        while True:
+            output_dir = tmp_path / str(point)
+            for d in dirs:
+                (output_dir / d).mkdir(parents=True)
+            identities = {_identity(os.lstat(output_dir / d)) for d in dirs}
+            urls = {f"{d}/w.bin": f"https://storage/{d}" for d in dirs}
+            service_client, _, _ = _clients(_urls_response(urls))
+            closing: list[bool] = []
+            seen: list[str] = []
+
+            def check(ours: bool, kind: str, point: int = point) -> None:
+                if closing and ours and len(seen) <= point:
+                    seen.append(kind)
+                    if len(seen) == point + 1:
+                        raise KeyboardInterrupt
+
+            def profile(frame: Any, event: str, arg: Any, ids: set[Any] = identities) -> None:
+                if event == "call" and frame.f_code is tree_close:
+                    closing.append(True)
+                if event in ("call", "c_return"):
+                    # In closing, or in closing one of the directories.
+                    ours = frame.f_code in closing_code or (
+                        frame.f_code is dir_close and frame.f_locals["self"]._identity in ids
+                    )
+                    check(ours, event)
+
+            def on_jump(code: Any, offset: int, destination: int) -> None:
+                if destination < offset:
+                    check(code in closing_code, "jump")
+
+            bodies = {f"https://storage/{d}": d.encode() for d in dirs}
+            with _patched(service_client, bodies):
+                if monitoring is not None and tool is not None:
+                    monitoring.use_tool_id(tool, "download_test")
+                    monitoring.register_callback(tool, monitoring.events.JUMP, on_jump)
+                    monitoring.set_local_events(
+                        tool, _download._close_all.__code__, monitoring.events.JUMP
+                    )
+                sys.setprofile(profile)
+                try:
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(output_dir))
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    sys.setprofile(None)
+                    if monitoring is not None and tool is not None:
+                        monitoring.set_local_events(tool, _download._close_all.__code__, 0)
+                        monitoring.register_callback(tool, monitoring.events.JUMP, None)
+                        monitoring.free_tool_id(tool)
+
+            assert closing
+            if len(seen) <= point:
+                break  # Past the last point.
+            jumps_seen = jumps_seen or seen[-1] == "jump"
+            assert len(identities & _open_directories()) <= 1, (point, seen)
+            for fd, st in _descriptors():  # The one lost, so as not to leak it.
+                if stat.S_ISDIR(st.st_mode) and _identity(st) in identities:
+                    os.close(fd)
+            assert sorted(os.listdir(output_dir)) == dirs
+            point += 1
+        assert point >= len(dirs)
+        assert jumps_seen or tool is None
+
+    def test_an_interrupt_while_the_held_directories_are_released_still_cleans_up(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        real_close_all = _download._close_all
+        staging: list[_Dir] = []
+        released: list[int] = []
+
+        def new_staging_subdir(self: _Dir) -> _Dir:
+            staging.append(real_new_staging_subdir(self))
+            return staging[-1]
+
+        def close_all(*opened: dict[tuple[str, ...], _Dir]) -> None:
+            # The download's own release, once the files are in place.
+            caller = sys._getframe(1).f_code
+            if caller is _download._download_external_weights.__code__ and not released:
+                released.append(1)
+                raise KeyboardInterrupt
+            real_close_all(*opened)
+
+        real_new_staging_subdir = _Dir.new_staging_subdir
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_download, "_close_all", close_all),
+            patch.object(_Dir, "new_staging_subdir", new_staging_subdir),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert released
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["sub"]
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"new"
+        assert len(staging) == 1 and staging[0]._fd is None
+
+    def test_the_directories_above_one_in_use_stay_open(self, tmp_path: Path):
+        # Never closed to make room, so the next file below them is reached without
+        # opening (and checking) them again.
+        urls = {"a/b/c/f.json": "https://storage/f", "a/d/g.json": "https://storage/g"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_open_checked = _download._Tree._open_checked
+        opened: list[tuple[str, ...]] = []
+
+        def open_checked(self: Any, parent: _Dir, rel: tuple[str, ...], create: bool) -> _Dir:
+            opened.append(rel)
+            return real_open_checked(self, parent, rel, create)
+
+        bodies = {"https://storage/f": b"f", "https://storage/g": b"g"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download._Tree, "_open_checked", open_checked),
+            patch.object(_download._Tree, "MAX_OPEN", 2),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert opened == [("a",), ("a", "b"), ("a", "b", "c"), ("a", "d")]
+        assert (tmp_path / "a" / "d" / "g.json").read_bytes() == b"g"
+
+    def test_directories_held_open_are_released_before_cleaning_up(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Cleaning up may need the descriptors (the download may have run out of them).
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub").mkdir()
+        urls = {"sub/a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        existing = _identity(os.lstat(tmp_path / "sub"))
+        real_download_file, real_remove_staging = _download._download_file, _Dir.remove_staging
+        held_while_cleaning_up: list[bool] = []
+
+        def download_file(url: str, *args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            if url == "https://storage/b":
+                raise WeightsDownloadError("Failed to download b.json")
+            return real_download_file(url, *args, **kwargs)
+
+        def remove_staging(
+            self: _Dir, staging: _Dir, *, keep_backups: bool, backups: Iterable[str] = ()
+        ) -> None:
+            held_while_cleaning_up.append(existing in _open_directories())
+            real_remove_staging(self, staging, keep_backups=keep_backups, backups=backups)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(_Dir, "remove_staging", remove_staging),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to download"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_while_cleaning_up == [False]
+        assert [p.name for p in tmp_path.iterdir()] == ["sub"]
+
+    def test_no_directory_is_left_held_open_when_staging_cannot_be_created(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub").mkdir()
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        existing = _identity(os.lstat(tmp_path / "sub"))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir(self: _Dir, name: str, mode: int) -> None:
+            if name.endswith(".download"):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            real_mkdir(self, name, mode)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "_mkdir", mkdir),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Permission denied"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert existing not in _open_directories()
+        assert [p.name for p in tmp_path.iterdir()] == ["sub"]
+
+    def test_an_interrupt_while_existing_directories_are_held_open_leaves_nothing(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # They are opened before the staging directory is created, so an interrupt
+        # there (on a slow network filesystem, say) leaves nothing to clean up.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.json").write_bytes(b"old-a")
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        real_subdir = _Dir.subdir
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if name == "sub":
+                raise KeyboardInterrupt
+            return real_subdir(self, name, listable=listable)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "subdir", subdir),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert [p.name for p in tmp_path.iterdir()] == ["sub"]
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"old-a"
+
+    def test_no_directory_is_held_open_once_descriptors_run_out(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Holding them is a precaution, not worth the descriptors the download needs.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        for d in ["a", "b", "c"]:
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "w.bin").write_bytes(b"old")
+        urls = {f"{d}/w.bin": f"https://storage/{d}" for d in ["a", "b", "c"]}
+        service_client, _, _ = _clients(_urls_response(urls))
+        existing = {_identity(os.lstat(tmp_path / d)) for d in ["a", "b", "c"]}
+        real_subdir, real_download_file = _Dir.subdir, _download._download_file
+        opened: list[str] = []
+        held_while_downloading: list[bool] = []
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            opened.append(name)
+            if opened.count("b") == 1 and name == "b":
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            return real_subdir(self, name, listable=listable)
+
+        def download_file(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            held_while_downloading.append(bool(existing & _open_directories()))
+            return real_download_file(*args, **kwargs)
+
+        bodies = {f"https://storage/{d}": f"new-{d}".encode() for d in ["a", "b", "c"]}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_download, "_download_file", download_file),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_while_downloading == [False, False, False]
+        for d in ["a", "b", "c"]:
+            assert (tmp_path / d / "w.bin").read_bytes() == f"new-{d}".encode()
+
+    def test_a_directory_that_cannot_be_held_open_is_left_out(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # With the ones below it, which are not looked for elsewhere. The others are
+        # still held, once each.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "a" / "x").mkdir(parents=True)
+        (tmp_path / "x").mkdir()
+        urls = {"a/x/w.bin": "https://storage/a", "x/w.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        existing = {d: _identity(os.lstat(tmp_path / d)) for d in ["a", "a/x", "x"]}
+        real_subdir, real_download_file = _Dir.subdir, _download._download_file
+        opened: list[str] = []
+        held_while_downloading: list[dict[str, int]] = []
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            opened.append(name)
+            if opened.count("a") == 1 and name == "a":
+                raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_subdir(self, name, listable=listable)
+
+        def download_file(*args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            counts = _directory_descriptors()
+            held_while_downloading.append({d: counts.get(i, 0) for d, i in existing.items()})
+            return real_download_file(*args, **kwargs)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_download, "_download_file", download_file),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert held_while_downloading == [{"a": 0, "a/x": 0, "x": 1}] * 2
+        assert (tmp_path / "a" / "x" / "w.bin").read_bytes() == b"new-a"
+        assert (tmp_path / "x" / "w.bin").read_bytes() == b"new-b"
+
+    def test_no_directory_is_open_twice_while_files_are_moved_into_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # One held open is closed once it is opened to move files into, so holding it
+        # costs no descriptor then.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub" / "deeper").mkdir(parents=True)
+        urls = {"sub/a.json": "https://storage/a", "sub/deeper/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        existing = {_identity(os.lstat(tmp_path / d)) for d in ["sub", "sub/deeper"]}
+        real_move = _Dir.move
+        most_open: list[int] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            counts = _directory_descriptors()
+            most_open.append(max(counts.get(identity, 0) for identity in existing))
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with _patched(service_client, bodies), patch.object(_Dir, "move", move):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert set(most_open) == {1}
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"new-a"
+        assert (tmp_path / "sub" / "deeper" / "b.json").read_bytes() == b"new-b"
+
+    def test_an_interrupt_while_a_held_directory_is_handed_over_leaves_none_open(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The directory has just been opened to move files into, and the descriptor
+        # that held it is being closed.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"b.json": "https://storage/b", "sub/a.json": "https://storage/a"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        sub = _identity(os.lstat(tmp_path / "sub"))
+        real_close, real_download_file = _Dir.close, _download._download_file
+        downloaded: list[str] = []
+        interrupted: list[str] = []
+
+        def download_file(url: str, *args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            downloaded.append(url)
+            return real_download_file(url, *args, **kwargs)
+
+        def close(self: _Dir) -> None:
+            handed_over = self._identity == sub and len(downloaded) == len(urls)
+            real_close(self)
+            if handed_over and not interrupted:
+                interrupted.append(self.name)
+                raise KeyboardInterrupt
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(_Dir, "close", close),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert interrupted == ["sub"]
+        assert sub not in _open_directories()
+        assert (tmp_path / "sub" / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "b.json").read_bytes() == b"old-b"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["b.json", "sub"]
+
+    def test_a_directory_whose_close_was_interrupted_is_not_closed_again(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Its number may have been given to another file since.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        (tmp_path / "sub").mkdir()
+        urls = {"sub/a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        sub = _identity(os.lstat(tmp_path / "sub"))
+        real_close, real_download_file = os.close, _download._download_file
+        failed: list[str] = []
+        interrupted: list[int] = []
+
+        def download_file(url: str, *args: Any, **kwargs: Any) -> tuple[int, int] | None:
+            if url == "https://storage/b":
+                failed.append(url)
+                raise WeightsDownloadError("Failed to download b.json")
+            return real_download_file(url, *args, **kwargs)
+
+        def close(fd: int) -> None:
+            held = False
+            if failed and not interrupted:
+                with suppress(OSError):
+                    held = _identity(os.fstat(fd)) == sub
+            real_close(fd)
+            if held:
+                interrupted.append(fd)
+                raise KeyboardInterrupt
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_download, "_download_file", download_file),
+            patch.object(os, "close", close),
+        ):
+            # Not an error from closing it again.
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert len(interrupted) == 1
+
+    def test_a_file_put_in_place_of_one_moved_in_before_it_is_undone_is_left_alone(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The reply to the rename that moves c.json into place was lost, and the file
+        # was given a new inode number (sshfs). Someone else then replaces it before the
+        # download undoes its moves: their file stays, and so does the original, in
+        # staging.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "c.json").write_bytes(b"old-c")
+        urls = {
+            "a.json": "https://storage/a",
+            "b.json": "https://storage/b",
+            "c.json": "https://storage/c",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat, real_roll_back = _Dir.move, _Dir.lstat, _download._roll_back
+        lost: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == "c.json":
+                lost.append(name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "c.json" and found is not None and lost:
+                values = list(found)
+                values[1] += 1000  # st_ino
+                return os.stat_result(values)
+            return found
+
+        def roll_back(*args: Any) -> list[Any]:
+            (tmp_path / "theirs").write_bytes(b"another")
+            os.replace(tmp_path / "theirs", tmp_path / "c.json")
+            return real_roll_back(*args)
+
+        bodies = {
+            "https://storage/a": b"new-a",
+            "https://storage/b": b"new-b",
+            "https://storage/c": b"new-c",
+        }
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_download, "_roll_back", roll_back),
+        ):
+            with pytest.raises(WeightsDownloadError, match=r"c\.json as backup-"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "c.json").read_bytes() == b"another"
+        assert not (tmp_path / "b.json").exists()
+        (staging,) = tmp_path.glob(".*.download")
+        assert b"old-c" in [p.read_bytes() for p in staging.glob("backup-*")]
+
+    @pytest.mark.parametrize("lookup", ["fresh", "cached"])
+    @pytest.mark.parametrize("error", [errno.EIO, errno.ENOENT], ids=["eio", "enoent"])
+    @pytest.mark.parametrize("staging", ["private", "shared", "shared-theirs"])
+    @pytest.mark.parametrize("which", ["new", "replaced"])
+    def test_a_move_into_place_reported_failed_that_took_effect_is_undone(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        error: int,
+        staging: str,
+        which: str,
+        lookup: str,
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed rename is taken at its word")
+        # The reply to the rename that moves a staged file into place was lost (EIO), or
+        # the rename was retried (ENOENT), and a filesystem that did not see it (sshfs)
+        # gives the file a new inode number. A lookup in staging may still find the
+        # staged file (sshfs keeps what it had cached when a rename fails). The file
+        # there is taken for the staged one if it has the staged file's owner, which
+        # need not be the current user (a filesystem may map owners).
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "c.json").write_bytes(b"old-c")
+        urls = {
+            "a.json": "https://storage/a",
+            "b.json": "https://storage/b",
+            "c.json": "https://storage/c",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        staged_name, target = ("file-1", "b.json") if which == "new" else ("file-2", "c.json")
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        lost: list[str] = []
+        cached: dict[str, os.stat_result | None] = {}
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == staged_name and lookup == "cached":
+                cached[name] = lstat(self, name)
+            real_move(self, name, dst, dst_name)
+            if name == staged_name:
+                lost.append(name)
+                raise OSError(error, os.strerror(error))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name in cached:
+                return cached[name]
+            found = real_lstat(self, name)
+            moved_in = name == target and bool(lost)
+            if found is None or not (moved_in or name == staged_name):
+                return found
+            values = list(found)
+            if moved_in:
+                values[1] += 1000  # st_ino
+            if staging == "shared-theirs":
+                values[4] += 1  # st_uid
+            return os.stat_result(values)
+
+        bodies = {
+            "https://storage/a": b"new-a",
+            "https://storage/b": b"new-b",
+            "https://storage/c": b"new-c",
+        }
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path) if staging != "private" else nullcontext(),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "c.json").read_bytes() == b"old-c"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "c.json"]
+
+    @pytest.mark.parametrize(
+        "planted", ["theirs", "theirs-private", "same-user", "same-user-directory"]
+    )
+    def test_a_file_put_in_place_of_a_staged_one_is_not_taken_for_it(
+        self, tmp_path: Path, file_ops_mode: bool, planted: str
+    ):
+        # Where staging is shared, someone else takes a staged file away (its move then
+        # fails) and puts their own at its destination: it has another owner. Or, with
+        # private staging, the move takes effect but its reply is lost, and someone else
+        # who can write to the output directory replaces the file there: it too has
+        # another owner. Or the move fails without moving anything, and another download
+        # by the same user puts a file there: the staged file is still in staging. Or
+        # the same user removes the staged file and makes a directory there: it is not a
+        # file.
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed rename is taken at its word")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1" and planted == "theirs-private":
+                real_move(self, name, dst, dst_name)
+                (tmp_path / "theirs").write_bytes(b"another")
+                os.replace(tmp_path / "theirs", dst.path / dst_name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            if name == "file-1":
+                if planted == "same-user-directory":
+                    (dst.path / dst_name).mkdir()
+                else:
+                    (dst.path / dst_name).write_bytes(b"another")
+                if planted == "same-user":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                (self.path / name).unlink()
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "b.json" and found is not None and planted.startswith("theirs"):
+                values = list(found)
+                values[4] += 1  # st_uid
+                return os.stat_result(values)
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path) if planted == "theirs" else nullcontext(),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        if planted == "same-user-directory":
+            assert (tmp_path / "b.json").is_dir()
+        else:
+            assert (tmp_path / "b.json").read_bytes() == b"another"
+
+    def test_a_staged_file_that_vanished_is_not_taken_for_a_file_that_appears_later(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The move into place fails because the staged file is gone, and the destination
+        # is empty: nothing was moved in. A file that appears there before the download
+        # undoes its moves is someone else's.
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed rename is taken at its word")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_roll_back = _Dir.move, _download._roll_back
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                (self.path / name).unlink()
+            real_move(self, name, dst, dst_name)
+
+        def roll_back(*args: Any) -> list[Any]:
+            (tmp_path / "b.json").write_bytes(b"another")
+            return real_roll_back(*args)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_download, "_roll_back", roll_back),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "b.json").read_bytes() == b"another"
+
+    @pytest.mark.parametrize("which", ["new", "replaced"])
+    def test_a_file_moved_into_place_is_taken_out_when_interrupted_before_it_is_looked_up(
+        self, tmp_path: Path, file_ops_mode: bool, which: str
+    ):
+        # Interrupted right after the move into place took effect, while the file there
+        # is looked up (a network round trip on sshfs).
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "c.json").write_bytes(b"old-c")
+        urls = {
+            "a.json": "https://storage/a",
+            "b.json": "https://storage/b",
+            "c.json": "https://storage/c",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        target = "b.json" if which == "new" else "c.json"
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        moved: list[str] = []
+        interrupted: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == target:
+                moved.append(dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == target and moved and not interrupted:
+                interrupted.append(name)
+                raise KeyboardInterrupt
+            return real_lstat(self, name)
+
+        bodies = {
+            "https://storage/a": b"new-a",
+            "https://storage/b": b"new-b",
+            "https://storage/c": b"new-c",
+        }
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert interrupted == [target]
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert (tmp_path / "c.json").read_bytes() == b"old-c"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "c.json"]
+
+    def test_an_interrupt_while_the_staging_directory_is_checked_leaves_nothing(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_unlink = _Dir.unlink
+        interrupted: list[str] = []
+
+        def unlink(self: _Dir, name: str) -> None:
+            if name == "probe" and not interrupted:
+                interrupted.append(name)
+                raise KeyboardInterrupt
+            real_unlink(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "unlink", unlink),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert interrupted == ["probe"]
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("when", ["mkdir", "open", "emfile", "probe"])
+    def test_an_interrupt_while_the_staging_directory_is_created_leaves_nothing(
+        self, tmp_path: Path, file_ops_mode: bool, when: str
+    ):
+        # Right after the directory is made, once it is opened, or once the file that
+        # checks it is created (each a network round trip on a network filesystem); or
+        # no descriptor is left to open it with.
+        if when == "probe" and not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_mkdir, real_subdir, real_create_file = _Dir._mkdir, _Dir.subdir, _Dir.create_file
+        interrupted: list[str] = []
+
+        def mkdir(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if when == "mkdir" and name.endswith(".download"):
+                interrupted.append(when)
+                raise KeyboardInterrupt
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if when == "emfile" and name.endswith(".download"):
+                interrupted.append(when)
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+            directory = real_subdir(self, name, listable=listable)
+            if when == "open" and name.endswith(".download"):
+                directory.close()
+                interrupted.append(when)
+                raise KeyboardInterrupt
+            return directory
+
+        def create_file(self: _Dir, name: str) -> Any:
+            file = real_create_file(self, name)
+            if when == "probe" and name == "probe":
+                file.close()
+                interrupted.append(when)
+                raise KeyboardInterrupt
+            return file
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_Dir, "create_file", create_file),
+        ):
+            with pytest.raises(WeightsDownloadError if when == "emfile" else KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert interrupted == [when]
+        urlopen.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_staging_directory_that_cannot_be_opened_is_left_alone(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Another directory may have been put under its name.
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_subdir = _Dir.subdir
+
+        def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+            if name.endswith(".download"):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_subdir(self, name, listable=listable)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            patch.object(_Dir, "subdir", subdir),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Permission denied"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        (staging,) = tmp_path.iterdir()
+        assert staging.name.endswith(".download")
+
+    @pytest.mark.parametrize("busy", [2, 20])
+    def test_the_probe_file_is_deleted_once_the_filesystem_lets_go_of_it(
+        self, tmp_path: Path, file_ops_mode: bool, busy: int
+    ):
+        # Through an SMB client that closes files in the background (smbnetfs), the
+        # server can refuse for a moment to delete a file just closed (EBUSY): tried
+        # again, for a second at most.
+        if not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_unlink = _Dir.unlink
+        refused: list[str] = []
+
+        def unlink(self: _Dir, name: str) -> None:
+            if name == "probe" and len(refused) < busy:
+                refused.append(name)
+                raise OSError(errno.EBUSY, os.strerror(errno.EBUSY))
+            real_unlink(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            patch.object(_Dir, "unlink", unlink),
+        ):
+            if busy < 20:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises((OSError, WeightsDownloadError), match=os.strerror(errno.EBUSY)):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert len(refused) == busy
+        if busy < 20:
+            assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"new-a"}
+        else:
+            urlopen.assert_not_called()
+
+    def test_the_probe_file_is_not_deleted_again_after_another_error(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_unlink = _Dir.unlink
+        tried: list[str] = []
+
+        def unlink(self: _Dir, name: str) -> None:
+            if name == "probe":
+                tried.append(name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_unlink(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            patch.object(_Dir, "unlink", unlink),
+        ):
+            with pytest.raises((OSError, WeightsDownloadError), match=os.strerror(errno.EIO)):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # Once, and once more to clean up.
+        assert tried == ["probe", "probe"]
+        urlopen.assert_not_called()
+
+    def test_a_file_already_under_the_probe_name_is_left_alone(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # It is not this download's (someone else's, where staging cannot be made
+        # private), so neither it nor the staging directory is deleted.
+        if not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_create_file = _Dir.create_file
+
+        def create_file(self: _Dir, name: str) -> Any:
+            if name == "probe":
+                (self.path / name).write_bytes(b"theirs")
+            return real_create_file(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            patch.object(_Dir, "create_file", create_file),
+        ):
+            with pytest.raises(WeightsDownloadError, match="File exists"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        (staging,) = tmp_path.iterdir()
+        assert (staging / "probe").read_bytes() == b"theirs"
+
+    def test_a_staging_directory_left_after_a_failed_check_is_named_in_a_warning(
+        self, tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+    ):
+        # The file that checks it cannot be removed (on a network filesystem, say), so
+        # neither can the directory.
+        if not file_ops_mode:
+            pytest.skip("with paths, the staging directory is not checked")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_create_file = _Dir.create_file
+
+        def create_file(self: _Dir, name: str) -> Any:
+            file = real_create_file(self, name)
+            if name == "probe":
+                file.close()
+                raise KeyboardInterrupt
+            return file
+
+        def unlink(self: _Dir, name: str) -> None:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "create_file", create_file),
+            patch.object(_Dir, "unlink", unlink),
+            caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.iterdir()
+        assert [p.name for p in staging.iterdir()] == ["probe"]
+        assert f"Failed to remove the staging directory {staging}" in caplog.text
+
+    def test_a_failed_move_aside_whose_backup_cannot_be_looked_up_is_restored(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_lstat = _Dir.lstat
+        looked_up: list[str] = []
+
+        def move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            raise OSError(errno.EIO, "Input/output error")
+
+        def lstat_fails(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0":
+                looked_up.append(name)
+                raise OSError(errno.ESTALE, "Stale file handle")
+            return real_lstat(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "move", move_fails),
+            patch.object(_Dir, "lstat", lstat_fails),
+        ):
+            # The rename's own error, not the lookup's.
+            with pytest.raises(WeightsDownloadError, match=r"\[Errno 5\].*were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        # With paths, where identities can be 0, the failure is taken at its word.
+        assert looked_up == (["backup-0"] if file_ops_mode else [])
+
+    @pytest.mark.parametrize("existing", [False, True], ids=["new-parent", "existing-parent"])
+    def test_a_directory_renamed_to_a_parent_of_a_destination_is_not_written_into(
+        self, tmp_path: Path, existing: bool
+    ):
+        # The user's own directory, which someone else can rename but not write into.
+        (tmp_path / "private").mkdir()
+        (tmp_path / "private" / "model.bin").write_bytes(b"mine")
+        if existing:
+            (tmp_path / "sub").mkdir()
+        service_client, _, _ = _clients(_urls_response({"sub/model.bin": "https://storage/a"}))
+        renamed: list[bool] = []
+
+        def rename_private_to_sub() -> None:
+            if not renamed:
+                renamed.append(True)
+                if existing:
+                    (tmp_path / "sub").rename(tmp_path / "old-sub")
+                (tmp_path / "private").rename(tmp_path / "sub")
+
+        with _patched(service_client, {"https://storage/a": b"new"}, on_read=rename_private_to_sub):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "sub" / "model.bin").read_bytes() == b"mine"
+        assert sorted(p.name for p in (tmp_path / "sub").iterdir()) == ["model.bin"]
+
+    def test_a_new_parent_swapped_for_a_link_is_not_followed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # An empty directory of the user's, which would pass the checks for a new one.
+        (tmp_path / "other").mkdir()
+        service_client, _, _ = _clients(_urls_response({"sub/w.bin": "https://storage/w"}))
+        real_mkdir, real_stat = _Dir._mkdir, Path.stat
+        swapped: list[bool] = []
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name == "sub":
+                swapped.append(True)
+                if file_ops_mode:
+                    (tmp_path / "sub").rmdir()
+                    (tmp_path / "sub").symlink_to("other", target_is_directory=True)
+
+        def sub_is_a_junction_once_swapped(self: Path, *, follow_symlinks: bool = True) -> object:
+            # Junctions exist only where the path fallback is used (Windows).
+            result = real_stat(self, follow_symlinks=follow_symlinks)
+            if file_ops_mode or not swapped or self.name != "sub" or follow_symlinks:
+                return result
+            return MagicMock(
+                st_mode=result.st_mode,
+                st_dev=result.st_dev,
+                st_ino=result.st_ino,
+                st_reparse_tag=0xA0000003,
+            )
+
+        with (
+            _patched(service_client, {"https://storage/w": b"new"}),
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(Path, "stat", sub_is_a_junction_once_swapped),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert list((tmp_path / "other").iterdir()) == []
+        assert not (tmp_path / "sub" / "w.bin").exists()
+
+    def test_a_directory_created_by_someone_else_during_the_download_is_refused(
+        self, tmp_path: Path
+    ):
+        service_client, _, _ = _clients(_urls_response({"sub/model.bin": "https://storage/a"}))
+
+        def someone_creates_sub() -> None:
+            (tmp_path / "sub").mkdir(exist_ok=True)
+
+        with _patched(service_client, {"https://storage/a": b"new"}, on_read=someone_creates_sub):
+            with pytest.raises(WeightsDownloadError, match="Created by another process"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert list((tmp_path / "sub").iterdir()) == []
+
+    @pytest.mark.parametrize("decoy", ["non-empty", "other-owner"])
+    def test_a_directory_swapped_in_for_a_new_parent_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool, decoy: str
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen directories through a descriptor")
+        (tmp_path / "decoy").mkdir()
+        if decoy == "non-empty":
+            (tmp_path / "decoy" / "notes.txt").write_bytes(b"mine")
+        decoy_id = _identity(os.stat(tmp_path / "decoy"))
+        service_client, _, _ = _clients(_urls_response({"sub/model.bin": "https://storage/a"}))
+        real_mkdir, real_fstat = _Dir._mkdir, os.fstat
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name == "sub":
+                (tmp_path / "sub").rename(tmp_path / "made")
+                (tmp_path / "decoy").rename(tmp_path / "sub")
+
+        def decoy_owned_by_someone_else(fd: int) -> os.stat_result:
+            found = real_fstat(fd)
+            if decoy != "other-owner" or _identity(found) != decoy_id:
+                return found
+            fields = list(found)
+            fields[4] = found.st_uid + 1  # st_uid
+            return os.stat_result(fields)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "fstat", decoy_owned_by_someone_else),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert not (tmp_path / "sub" / "model.bin").exists()
+
+    @pytest.mark.parametrize("max_open", [0, 3])
+    @pytest.mark.parametrize(
+        "case", ["succeeds", "rolled-back", "new-dirs-rolled-back", "new-dirs-first-succeeds"]
+    )
+    def test_many_directories_use_a_bounded_number_of_descriptors(
+        self, tmp_path: Path, file_ops_mode: bool, case: str, max_open: int
+    ):
+        names = [f"layer_{i:02}/{part}/w.bin" for i in range(12) for part in ("q", "k")]
+        fail = case.endswith("rolled-back")
+        if case != "new-dirs-rolled-back":
+            for name in names:
+                (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path / name).write_bytes(b"old")
+        if case == "new-dirs-first-succeeds":
+            # Moved into before the existing ones, which are held open meanwhile.
+            names += [f"a_{i}/b/w.bin" for i in range(4)]
+        urls = {name: f"https://storage/{i}" for i, name in enumerate(names)}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = dict.fromkeys(urls.values(), b"new")
+        real_open_dir_fd, real_close, real_move = (
+            _download._open_dir_fd,
+            _Dir.close,
+            _Dir.move,
+        )
+        open_now, peak = [0], [0]
+
+        def counting_open(*args: Any, **kwargs: Any) -> int:
+            open_now[0] += 1
+            peak[0] = max(peak[0], open_now[0])
+            return real_open_dir_fd(*args, **kwargs)
+
+        def counting_close(self: _Dir) -> None:
+            if self._fd is not None:
+                open_now[0] -= 1
+            real_close(self)
+
+        def last_move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if file_ops_mode:
+                # Also directories opened again after being closed move through descriptors.
+                assert self._fd is not None and dst._fd is not None
+            last = (dst.path.parent.name, dst.path.name, dst_name) == ("layer_11", "q", "w.bin")
+            if fail and last and name.startswith("file-"):
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_download._Tree, "MAX_OPEN", max_open),
+            patch.object(_download, "_open_dir_fd", counting_open),
+            patch.object(_Dir, "close", counting_close),
+            patch.object(_Dir, "move", last_move_fails),
+        ):
+            if fail:
+                with pytest.raises(WeightsDownloadError, match="were restored"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        if case == "new-dirs-rolled-back":
+            assert not any((tmp_path / name).exists() for name in names)
+        elif case == "new-dirs-first-succeeds":
+            assert all((tmp_path / name).read_bytes() == b"new" for name in names)
+        else:
+            expected = b"old" if fail else b"new"
+            assert all((tmp_path / name).read_bytes() == expected for name in names)
+        # The output dir, staging, MAX_OPEN directories (held open, or open to move files
+        # into; or the chain of 2 being used, if more) and the one being opened.
+        assert peak[0] <= 2 + max(max_open, 2) + 1
+        assert open_now[0] == 0
+
+    def test_the_manifest_is_kept_while_staging_cannot_be_emptied(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        (tmp_path / "a.bin").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_unlink = _Dir.unlink
+
+        def backup_cannot_be_deleted(self: _Dir, name: str) -> None:
+            if name.startswith("backup-"):
+                raise PermissionError(errno.EACCES, "Permission denied", name)
+            real_unlink(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "unlink", backup_cannot_be_deleted),
+            caplog.at_level(logging.WARNING),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"new"
+        assert "Failed to remove the staging directory" in caplog.text
+        (staging,) = tmp_path.glob(".*.download")
+        assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "a.bin"
+
+    def test_a_staging_directory_with_another_default_acl_is_not_used(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # The user's own empty directory, whose default ACL would let others read and
+        # write what is created in it.
+        (tmp_path / "team").mkdir()
+        team_id = _identity(os.stat(tmp_path / "team"))
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (tmp_path / name).rename(tmp_path / "made")
+                (tmp_path / "team").rename(tmp_path / name)
+
+        def default_acl(fd: int | None) -> bytes | None:
+            if fd is not None and _identity(os.fstat(fd)) == team_id:
+                return b"group:team:rwx"
+            return b""
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(_download, "_default_acl", default_acl),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        # Refused and left as it is, under the name it was put at.
+        assert team_id in {_identity(p.stat()) for p in tmp_path.iterdir()}
+
+    def test_a_directory_that_is_plainly_not_the_new_one_is_left_as_it_was(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # A shared directory of the user's, with files the team uses.
+        (tmp_path / "team").mkdir()
+        (tmp_path / "team" / "notes.txt").write_bytes(b"ours")
+        (tmp_path / "team").chmod(0o2775)
+        team_mode = stat.S_IMODE((tmp_path / "team").stat().st_mode)
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (tmp_path / name).rename(tmp_path / "made")
+                (tmp_path / "team").rename(tmp_path / name)
+                (tmp_path / "made").rename(tmp_path / "team-made")
+                swapped.append(name)
+
+        swapped: list[str] = []
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "fchmod", wraps=os.fchmod) as fchmod,
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        fchmod.assert_not_called()
+        assert stat.S_IMODE((tmp_path / swapped[0]).stat().st_mode) == team_mode
+        assert (tmp_path / swapped[0] / "notes.txt").read_bytes() == b"ours"
+
+    def test_a_mode_change_is_undone_when_the_directory_fails_the_second_check(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        (tmp_path / "shared").mkdir()
+        (tmp_path / "shared").chmod(0o775)
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_fchmod = _Dir._mkdir, os.fchmod
+        swapped: list[str] = []
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (tmp_path / name).rename(tmp_path / "made")
+                (tmp_path / "shared").rename(tmp_path / name)
+                swapped.append(name)
+
+        def fchmod_then_filled(fd: int, mode: int) -> None:
+            real_fchmod(fd, mode)
+            if swapped and mode & 0o077 == 0:
+                # Someone else adds a file just before the mode change takes effect.
+                (tmp_path / swapped[0] / "theirs").write_bytes(b"x")
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "fchmod", fchmod_then_filled),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert stat.S_IMODE((tmp_path / swapped[0]).stat().st_mode) == 0o775
+
+    def test_a_staging_directory_made_private_is_not_changed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Changing the mode would also clear its setgid bit where the user is not in
+        # the output directory's group.
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            # os.fchmod exists on Windows only from Python 3.13.
+            patch.object(os, "fchmod", wraps=getattr(os, "fchmod", None), create=True) as fchmod,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        fchmod.assert_not_called()
+        assert (tmp_path / "a.bin").read_bytes() == b"x"
+
+    @pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs O_PATH")
+    @pytest.mark.parametrize("unreadable", ["output-dir", "subdir"])
+    def test_a_directory_that_can_be_written_but_not_listed_works(
+        self, tmp_path: Path, unreadable: str
+    ):
+        (tmp_path / "weights").mkdir()
+        (tmp_path / "weights" / "w.bin").write_bytes(b"old")
+        refused = str(tmp_path) if unreadable == "output-dir" else "weights"
+        urls = {"a.json": "https://storage/a", "weights/w.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_open = os.open
+
+        def no_read_access(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            # Simulates a -wx directory, which even root could read.
+            reading_dir = flags & os.O_DIRECTORY and not flags & os.O_PATH
+            if reading_dir and os.fsdecode(path) == refused:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        bodies = {"https://storage/a": b"{}", "https://storage/b": b"new"}
+        with _patched(service_client, bodies), patch.object(os, "open", no_read_access):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "weights" / "w.bin").read_bytes() == b"new"
+        assert (tmp_path / "a.json").read_bytes() == b"{}"
+
+    def test_move_errors_name_full_paths(self, tmp_path: Path):
+        for part in ("policy", "value"):
+            (tmp_path / part).mkdir()
+            (tmp_path / part / "model.bin").write_bytes(b"old")
+        urls = {"policy/model.bin": "https://storage/a", "value/model.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_rename, real_replace = os.rename, os.replace
+
+        def refuse_second_move_aside(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+            if os.fsdecode(dst).endswith("backup-1"):
+                # As os.rename reports it: only the names it was given.
+                raise PermissionError(
+                    errno.EACCES, "Permission denied", os.fsdecode(src), None, os.fsdecode(dst)
+                )
+            (real_rename if "src_dir_fd" in kwargs else real_replace)(src, dst, *args, **kwargs)
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(os, "rename", refuse_second_move_aside),
+            patch.object(os, "replace", refuse_second_move_aside),
+        ):
+            with pytest.raises(WeightsDownloadError, match="were restored") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert str(tmp_path.resolve() / "value" / "model.bin") in str(raised.value)
+        assert (tmp_path / "policy" / "model.bin").read_bytes() == b"old"
+
+    @pytest.mark.parametrize("with_originals", [False, True])
+    def test_a_destination_another_download_replaced_is_left_alone_on_rollback(
+        self, tmp_path: Path, with_originals: bool
+    ):
+        if with_originals:
+            (tmp_path / "a.json").write_bytes(b"old a")
+            (tmp_path / "b.json").write_bytes(b"old b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def other_download_finishes_then_move_fails(
+            self: _Dir, name: str, dst: _Dir, dst_name: str
+        ) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                # Another download into the same directory puts its own a.json in place.
+                (tmp_path / "other").write_bytes(b"other download's a")
+                (tmp_path / "other").replace(tmp_path / "a.json")
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new a", "https://storage/b": b"new b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", other_download_finishes_then_move_fails),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"other download's a"
+        if with_originals:
+            assert (tmp_path / "b.json").read_bytes() == b"old b"
+            assert "a.json as backup-0" in str(raised.value)
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old a"
+        else:
+            assert not (tmp_path / "b.json").exists()
+
+    def test_a_file_name_that_is_not_utf_8_is_refused(self, tmp_path: Path):
+        # os.fsdecode's form of the Latin-1 name b"caf\xe9.bin".
+        name = "caf\udce9.bin"
+        service_client, _, _ = _clients(_urls_response({name: "https://storage/a"}))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="may only use ASCII letters"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert not list(tmp_path.iterdir())
+
+    def test_a_filesystem_numbering_empty_files_alike_is_supported(self, tmp_path: Path):
+        # FAT on macOS numbers a file by its first cluster, and all empty files alike.
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def fat(found: os.stat_result) -> os.stat_result:
+            if not stat.S_ISREG(found.st_mode) or found.st_size:
+                return found
+            fields = list(found)
+            fields[1] = 999999999  # st_ino
+            return os.stat_result(fields)
+
+        urls = {"adapter_config.json": "https://storage/a", "weights.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b'{"r": 8}', "https://storage/b": b"w" * 5000}
+        with (
+            _patched(service_client, bodies),
+            patch.object(os, "stat", lambda *a, **k: fat(real_stat(*a, **k))),
+            patch.object(os, "fstat", lambda fd: fat(real_fstat(fd))),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "weights.bin").read_bytes() == b"w" * 5000
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="finds open files through /proc")
+    @pytest.mark.parametrize("in_use", ["nothing", "original", "destination"])
+    def test_a_filesystem_where_moving_a_file_changes_its_id_is_rolled_back(
+        self, tmp_path: Path, file_ops_mode: bool, in_use: str
+    ):
+        if file_ops_mode and not os.path.isdir("/proc/self/fd"):
+            pytest.skip("needs /proc")
+        # FAT on Windows numbers a file by its directory and its place in it.
+        real_stat, real_fstat = os.stat, os.fstat
+
+        def fat(found: os.stat_result, parent: int, name: str) -> os.stat_result:
+            if not stat.S_ISREG(found.st_mode):
+                return found
+            fields = list(found)
+            fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
+            return os.stat_result(fields)
+
+        def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
+            found = real_stat(path, dir_fd=dir_fd, **kwargs)
+            if dir_fd is not None:
+                return fat(found, real_fstat(dir_fd).st_ino, os.fsdecode(path))
+            where = Path(os.fsdecode(path))
+            return fat(found, real_stat(where.parent).st_ino, where.name)
+
+        def fake_fstat(fd: int) -> os.stat_result:
+            where = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            return fat(real_fstat(fd), real_stat(where.parent).st_ino, where.name)
+
+        (tmp_path / "config.json").write_bytes(b"old config")
+        urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def config_in_use(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            # The original, before it is moved aside; or the name, once it has been.
+            if (name == "config.json" and in_use == "original") or (
+                name == "file-1" and in_use == "destination"
+            ):
+                raise PermissionError(errno.EACCES, "In use by another process")
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(os, "stat", fake_stat),
+            patch.object(os, "fstat", fake_fstat),
+            patch.object(_Dir, "move", config_in_use),
+        ):
+            if in_use == "nothing":
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises(WeightsDownloadError, match="were restored"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        if in_use == "nothing":
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["adapter.bin", "config.json"]
+            assert (tmp_path / "config.json").read_bytes() == b"new config"
+        else:
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json"]
+            assert (tmp_path / "config.json").read_bytes() == b"old config"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX directory modes")
+    def test_staging_directory_is_private(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        modes: list[int] = []
+
+        def record_staging_mode() -> None:
+            (staging,) = tmp_path.glob(".*.download")
+            modes.append(staging.stat().st_mode & 0o777)
+
+        with _patched(service_client, {"https://storage/a": b"x"}, on_read=record_staging_mode):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert modes and set(modes) == {0o700}
+
+    def test_an_output_dir_that_is_a_file_raises_weights_download_error(self, tmp_path: Path):
+        out = tmp_path / "out"
+        out.write_bytes(b"not a directory")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        with _patched(service_client, {"https://storage/a": b"x"}):
+            with pytest.raises(WeightsDownloadError, match="Failed to write the checkpoint"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert out.read_bytes() == b"not a directory"
+        service_client.close.assert_called_once_with("errored")
+
+    def test_redownload_replaces_existing_files(self, tmp_path: Path):
+        urls = {
+            "adapter_config.json": "https://storage/a",
+            "weights/model.bin": "https://storage/b",
+        }
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "weights").mkdir()
+        (tmp_path / "adapter_config.json").write_bytes(b"old")
+        (tmp_path / "weights" / "model.bin").write_bytes(b"old weights")
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        with _patched(service_client, bodies):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "adapter_config.json").read_bytes() == b"new"
+        assert (tmp_path / "weights" / "model.bin").read_bytes() == b"new weights"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["adapter_config.json", "weights"]
+        assert sorted(p.name for p in (tmp_path / "weights").iterdir()) == ["model.bin"]
+
+    def test_a_file_where_a_directory_is_needed_is_refused_before_downloading(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"x/y.bin": "https://storage/y"}))
+        (tmp_path / "x").write_bytes(b"mine")
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="is not a directory"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert (tmp_path / "x").read_bytes() == b"mine"
+
+    def test_a_name_listed_as_file_and_directory_is_refused_before_downloading(
+        self, tmp_path: Path
+    ):
+        urls = {"x": "https://storage/x", "x/y.bin": "https://storage/y"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with _patched(service_client, {}) as urlopen:
+            with pytest.raises(WeightsDownloadError, match="both as a file and as a directory"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+
+    def test_a_mount_point_inside_the_output_dir_is_refused_before_downloading(
+        self, tmp_path: Path
+    ):
+        service_client, _, _ = _clients(_urls_response({"weights/w.bin": "https://storage/w"}))
+        (tmp_path / "weights").mkdir()
+        real_stat = Path.stat
+
+        def weights_on_another_device(
+            self: Path, *, follow_symlinks: bool = True
+        ) -> os.stat_result:
+            result = real_stat(self, follow_symlinks=follow_symlinks)
+            if self.name != "weights":
+                return result
+            fields = list(result)
+            fields[2] = result.st_dev + 1  # st_dev
+            return os.stat_result(fields)
+
+        with (
+            _patched(service_client, {}) as urlopen,
+            patch.object(Path, "stat", weights_on_another_device),
+        ):
+            with pytest.raises(WeightsDownloadError, match="different filesystem"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+
+    def test_a_local_write_error_is_not_reported_as_a_network_error(self, tmp_path: Path):
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+
+        def disk_full(self: _Dir, name: str) -> object:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            patch.object(_Dir, "create_file", disk_full),
+        ):
+            with pytest.raises(
+                WeightsDownloadError, match="Failed to write the checkpoint"
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "signed URL" not in str(raised.value)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_interrupt_just_after_an_original_is_moved_aside_restores_it(self, tmp_path: Path):
+        (tmp_path / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_move = _Dir.move
+
+        def interrupted_after_moving_aside(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name.startswith("backup-"):
+                raise KeyboardInterrupt
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", interrupted_after_moving_aside),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    def test_an_interrupt_before_an_original_is_moved_aside_leaves_it_in_place(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        (tmp_path / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_move = _Dir.move
+
+        def interrupted_before_moving_aside(
+            self: _Dir, name: str, dst: _Dir, dst_name: str
+        ) -> None:
+            if dst_name.startswith("backup-"):
+                raise KeyboardInterrupt
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", interrupted_before_moving_aside),
+            caplog.at_level(logging.WARNING),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+        assert "moved aside" not in caplog.text
+
+    def test_an_original_moved_aside_is_kept_when_interrupted_and_it_cannot_be_looked_up(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        (tmp_path / "a.json").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def interrupted_after_moving_aside(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name.startswith("backup-"):
+                raise KeyboardInterrupt
+
+        def lstat_fails(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0":
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_Dir, "move", interrupted_after_moving_aside),
+            patch.object(_Dir, "lstat", lstat_fails),
+            caplog.at_level(logging.WARNING),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (backup,) = tmp_path.glob(".*.download/backup-0")
+        assert backup.read_bytes() == b"old"
+        assert "a.json as backup-0" in caplog.text
+
+    def test_an_interrupted_move_is_rolled_back(self, tmp_path: Path):
+        urls = {"a.json": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        (tmp_path / "a.json").write_bytes(b"old")
+        (tmp_path / "b.bin").write_bytes(b"old weights")
+        real_move = _Dir.move
+        interrupted = False
+
+        def move_interrupted_onto_b(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            nonlocal interrupted
+            if dst_name == "b.bin" and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new weights"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move_interrupted_onto_b),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"old"
+        assert (tmp_path / "b.bin").read_bytes() == b"old weights"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.bin"]
 
     def test_a_long_download_never_touches_the_ttl(self, tmp_path: Path):
         service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
@@ -348,6 +6177,574 @@ class TestExternalWeights:
         with _patched(service_client, {}):
             with pytest.raises(WeightsDownloadError, match="download URLs"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    @pytest.mark.parametrize("listable", [True, False], ids=["listable", "write-only"])
+    def test_a_staging_directory_with_a_real_other_default_acl_is_not_used(
+        self, tmp_path: Path, file_ops_mode: bool, listable: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        if not listable and not hasattr(os, "O_PATH"):
+            pytest.skip("needs O_PATH")
+        if not listable and not os.path.isdir("/proc/self/fd"):
+            pytest.skip("needs /proc")  # Without it, the check is skipped (see _default_acl).
+        (tmp_path / "team").mkdir()
+        _set_default_acl(tmp_path / "team", _TEAM_ACL)
+        team_id = _identity(os.stat(tmp_path / "team"))
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_open = _Dir._mkdir, os.open
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (tmp_path / name).rename(tmp_path / "made")
+                (tmp_path / "team").rename(tmp_path / name)
+
+        def no_read_access(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            # Simulates an output directory that can be written but not listed.
+            reading_dir = flags & os.O_DIRECTORY and not flags & getattr(os, "O_PATH", 0)
+            if not listable and reading_dir and os.fsdecode(path) == str(tmp_path):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "open", no_read_access),
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        assert team_id in {_identity(p.stat()) for p in tmp_path.iterdir()}
+
+    @pytest.mark.parametrize("listable", [True, False], ids=["listable", "write-only"])
+    def test_an_output_dir_with_a_default_acl_is_downloaded_into(
+        self, tmp_path: Path, listable: bool
+    ):
+        if not listable and not hasattr(os, "O_PATH"):
+            pytest.skip("needs O_PATH")
+        out = tmp_path / "out"
+        out.mkdir()
+        _set_default_acl(out, _TEAM_ACL)
+        urls = {"a.bin": "https://storage/a", "sub/b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_open = os.open
+
+        def no_read_access(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            reading_dir = flags & os.O_DIRECTORY and not flags & getattr(os, "O_PATH", 0)
+            if not listable and reading_dir and os.fsdecode(path) == str(out):
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        bodies = {"https://storage/a": b"a", "https://storage/b": b"b"}
+        with _patched(service_client, bodies), patch.object(os, "open", no_read_access):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.bin").read_bytes() == b"a"
+        assert (out / "sub" / "b.bin").read_bytes() == b"b"
+
+    @pytest.mark.parametrize("parent", ["plain", "setgid"])
+    def test_a_setgid_directory_of_another_group_is_not_used_for_staging(
+        self, tmp_path: Path, file_ops_mode: bool, parent: str
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # Files made in a setgid directory get its group, which would let that group
+        # read what is downloaded.
+        out = tmp_path / "out"
+        out.mkdir()
+        group = _other_group(out)
+        if parent == "setgid":
+            _give_group(out, group)
+            out.chmod(0o2775)
+            group = _other_group(out)
+        (out / "team").mkdir()
+        _give_group(out / "team", group)
+        (out / "team").chmod(0o2770)
+        if not (out / "team").stat().st_mode & stat.S_ISGID:
+            pytest.skip("cannot make a setgid directory here")
+        team_id = _identity(os.stat(out / "team"))
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir = _Dir._mkdir
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (out / name).rename(out / "made")
+                (out / "team").rename(out / name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "fchmod", wraps=os.fchmod) as fchmod,
+        ):
+            with pytest.raises(WeightsDownloadError, match="was replaced"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        fchmod.assert_not_called()  # Plainly not the new one: refused before any change.
+        (team,) = (p for p in out.iterdir() if _identity(p.stat()) == team_id)
+        assert team.stat().st_mode & stat.S_ISGID and team.stat().st_gid == group
+
+    @pytest.mark.parametrize("may_give_group", [True, False], ids=["member", "not-member"])
+    @pytest.mark.parametrize("made_in", ["elsewhere", "output-dir"])
+    def test_a_plain_directory_in_a_setgid_output_dir_is_used_only_if_files_get_its_group(
+        self, tmp_path: Path, file_ops_mode: bool, made_in: str, may_give_group: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # Files made in it would not get the output directory's group, as they would in
+        # one made there, but the current user's: a group that may let others read them.
+        out = tmp_path / "out"
+        out.mkdir()
+        group = _not_our_group()
+        _give_group(out, group)
+        out.chmod(0o2775)
+        if not out.stat().st_mode & stat.S_ISGID:
+            pytest.skip("cannot make a setgid directory here")
+        team = (tmp_path if made_in == "elsewhere" else out) / "team"
+        team.mkdir()
+        team.chmod(0o770)  # The user's own, and not setgid.
+        (team / "probe").touch()
+        if (team / "probe").stat().st_gid == group:
+            # BSD group semantics (macOS, or a grpid mount): harmless, as in one made there.
+            pytest.skip("files get their directory's group here")
+        (team / "probe").unlink()
+        if made_in == "elsewhere":
+            team = team.rename(out / "team")
+        team_id = _identity(team.stat())
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_fchown = _Dir._mkdir, os.fchown
+        given: list[int] = []
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (out / name).rename(out / "made")
+                (out / "team").rename(out / name)
+
+        def fchown(fd: int, uid: int, gid: int) -> None:
+            if not may_give_group:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            real_fchown(fd, uid, gid)
+            given.append(gid)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "fchown", fchown),
+        ):
+            if may_give_group:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+            else:
+                with pytest.raises(WeightsDownloadError, match="do not get the group"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        if may_give_group:
+            # Used, and what is downloaded gets the output directory's group.
+            assert (out / "a.bin").read_bytes() == b"x"
+            assert (out / "a.bin").stat().st_gid == group and set(given) == {group}
+            assert sorted(p.name for p in out.iterdir()) == ["a.bin", "made"]
+            return
+        urlopen.assert_not_called()
+        (team,) = (p for p in out.iterdir() if _identity(p.stat()) == team_id)
+        assert stat.S_IMODE(team.stat().st_mode) == 0o770 and not list(team.iterdir())
+
+    @pytest.mark.parametrize("may_give_group", [True, False], ids=["member", "not-member"])
+    def test_files_get_a_setgid_output_dirs_group_where_the_filesystem_ignores_it(
+        self, tmp_path: Path, file_ops_mode: bool, may_give_group: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # fuse-overlayfs gives new directories and files the creator's group, setgid
+        # parent or not.
+        out = tmp_path / "out"
+        out.mkdir()
+        group = _not_our_group()
+        _give_group(out, group)
+        out.chmod(0o2775)
+        if not out.stat().st_mode & stat.S_ISGID:
+            pytest.skip("cannot make a setgid directory here")
+        urls = {"a.bin": "https://storage/a", "sub/b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_mkdir, real_fchown = _Dir._mkdir, os.fchown
+
+        def mkdir_ignoring_setgid(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            made = self.path / name
+            os.chown(made, -1, os.getegid())
+            made.chmod(stat.S_IMODE(made.stat().st_mode) & ~stat.S_ISGID)
+            if made.stat().st_mode & stat.S_ISGID:
+                pytest.skip("cannot clear a directory's setgid bit here")
+
+        def fchown(fd: int, uid: int, gid: int) -> None:
+            if not may_give_group:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            real_fchown(fd, uid, gid)
+
+        bodies = {"https://storage/a": b"a", "https://storage/b": b"b"}
+        with (
+            _patched(service_client, bodies) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_ignoring_setgid),
+            patch.object(os, "fchown", fchown),
+        ):
+            if may_give_group:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+            else:
+                with pytest.raises(WeightsDownloadError, match="does not apply the setgid"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        if may_give_group:
+            assert (out / "a.bin").read_bytes() == b"a"
+            assert (out / "sub" / "b.bin").read_bytes() == b"b"
+            assert (out / "a.bin").stat().st_gid == group
+            assert (out / "sub" / "b.bin").stat().st_gid == group
+            assert sorted(p.name for p in out.iterdir()) == ["a.bin", "sub"]
+        else:
+            urlopen.assert_not_called()
+            # Could also be someone else's: left as it is.
+            (left,) = out.iterdir()
+            assert left.name.endswith(".download") and not list(left.iterdir())
+
+    def test_a_file_that_cannot_be_given_the_group_fails_the_download(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        fds = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
+        out = tmp_path / "out"
+        out.mkdir()
+        _give_group(out, _not_our_group())
+        out.chmod(0o2775)
+        if not out.stat().st_mode & stat.S_ISGID:
+            pytest.skip("cannot make a setgid directory here")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_fchown = _Dir._mkdir, os.fchown
+        calls: list[int] = []
+
+        def mkdir_ignoring_setgid(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            made = self.path / name
+            os.chown(made, -1, os.getegid())
+            made.chmod(stat.S_IMODE(made.stat().st_mode) & ~stat.S_ISGID)
+
+        def fchown_once(fd: int, uid: int, gid: int) -> None:
+            calls.append(fd)
+            if len(calls) > 1:  # The probe's succeeds.
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            real_fchown(fd, uid, gid)
+
+        before = len(os.listdir(fds)) if fds is not None else None
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            patch.object(_Dir, "_mkdir", mkdir_ignoring_setgid),
+            patch.object(os, "fchown", fchown_once),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Operation not permitted"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert len(calls) == 2
+        if fds is not None:
+            assert len(os.listdir(fds)) == before
+        assert list(out.iterdir()) == []
+
+    def test_a_staging_directory_that_loses_its_setgid_bit_is_removed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        # Where new directories get group bits whatever mode is asked for (bindfs
+        # --create-with-perms), making one private clears its setgid bit if the current
+        # user is not in its group, and files made in it would not get that group.
+        out = tmp_path / "out"
+        out.mkdir()
+        _give_group(out, _other_group(out))
+        out.chmod(0o2775)
+        if not out.stat().st_mode & stat.S_ISGID:
+            pytest.skip("cannot make a setgid directory here")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_fchmod = _Dir._mkdir, os.fchmod
+
+        def mkdir_with_group_bits(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                # With out's group, also where the filesystem does not apply the bit.
+                os.chown(out / name, -1, out.stat().st_gid)
+                (out / name).chmod(0o2770)
+
+        def fchmod_as_non_member(fd: int, mode: int) -> None:
+            real_fchmod(fd, mode & ~stat.S_ISGID)
+
+        real_rmdir_if_same = _Dir._rmdir_if_same
+        modes: list[int] = []
+
+        def rmdir_if_same(self: _Dir, sub: _Dir) -> None:
+            assert sub._fd is not None
+            modes.append(stat.S_IMODE(os.fstat(sub._fd).st_mode))
+            real_rmdir_if_same(self, sub)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_with_group_bits),
+            patch.object(os, "fchmod", fchmod_as_non_member),
+            patch.object(_Dir, "_rmdir_if_same", rmdir_if_same),
+        ):
+            with pytest.raises(WeightsDownloadError, match="not in its group") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert not isinstance(raised.value, _NotTheNewDirectory)
+        urlopen.assert_not_called()
+        assert list(out.iterdir()) == []
+        assert modes == [0o700]  # Private until it was removed.
+
+    def test_a_directory_that_cannot_be_searched_is_left_as_it_was(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback does not reopen staging through a descriptor")
+        (tmp_path / "team").mkdir()
+        team_id = _identity((tmp_path / "team").stat())
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_mkdir, real_stat, real_fstat = _Dir._mkdir, os.stat, os.fstat
+
+        def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+            real_mkdir(self, name, mode)
+            if name.endswith(".download"):
+                (tmp_path / name).rename(tmp_path / "made")
+                (tmp_path / "team").rename(tmp_path / name)
+
+        def team_not_searchable(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any):
+            # As for a mode 0600 directory, to anyone but root.
+            if dir_fd is not None and _identity(real_fstat(dir_fd)) == team_id:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return real_stat(path, *args, dir_fd=dir_fd, **kwargs)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}) as urlopen,
+            patch.object(_Dir, "_mkdir", mkdir_then_swap),
+            patch.object(os, "stat", team_not_searchable),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Cannot check") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        urlopen.assert_not_called()
+        # Why, with the full path.
+        cause = raised.value.__cause__
+        assert isinstance(cause, PermissionError)
+        assert Path(cause.filename).relative_to(tmp_path.resolve()).parts[0].endswith(".download")
+        assert team_id in {_identity(p.stat()) for p in tmp_path.iterdir()}
+
+    @pytest.mark.parametrize("mode", [0o2775, 0o775], ids=["setgid", "plain"])
+    def test_an_output_dir_of_another_group_is_downloaded_into(
+        self, tmp_path: Path, file_ops_mode: bool, mode: int
+    ):
+        out = tmp_path / "out"
+        out.mkdir()
+        group = _other_group(out)
+        _give_group(out, group)
+        out.chmod(mode)
+        if stat.S_IMODE(out.stat().st_mode) != mode:
+            pytest.skip("cannot make a setgid directory here")
+        urls = {"a.bin": "https://storage/a", "sub/b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        (out / "made-here").touch()
+        made_here = (out / "made-here").stat().st_gid
+        (out / "made-here").unlink()
+        (out / "made-here").mkdir()
+        made_dir = (out / "made-here").stat().st_gid
+        (out / "made-here").rmdir()
+        applied = made_here == group and made_dir == group
+        if mode & stat.S_ISGID and not applied and not file_ops_mode:
+            pytest.skip("the path fallback relies on the filesystem applying the setgid bit")
+
+        bodies = {"https://storage/a": b"a", "https://storage/b": b"b"}
+        with _patched(service_client, bodies):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.bin").read_bytes() == b"a"
+        assert (out / "sub" / "b.bin").read_bytes() == b"b"
+        # What is downloaded gets the output directory's group if it is setgid, also
+        # where the filesystem does not apply the bit (fuse-overlayfs); otherwise the
+        # group a file made there gets.
+        expected = group if mode & stat.S_ISGID else made_here
+        assert (out / "a.bin").stat().st_gid == expected
+        assert (out / "sub" / "b.bin").stat().st_gid == expected
+
+    def test_a_directory_that_cannot_be_checked_is_closed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("the path fallback holds no descriptors")
+        service_client, _, _ = _clients(_urls_response({"sub/a.bin": "https://storage/a"}))
+        real_subdir, real_is_new_in = _Dir.subdir, _Dir.is_new_in
+        opened: list[_Dir] = []
+
+        def subdir(self: _Dir, name: str, **kwargs: bool) -> _Dir:
+            opened.append(real_subdir(self, name, **kwargs))
+            return opened[-1]
+
+        def is_new_in(self: _Dir, parent: _Dir, owner: int | None = None) -> bool:
+            if self.name == "sub":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_is_new_in(self, parent, owner)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"x"}),
+            patch.object(_Dir, "subdir", subdir),
+            patch.object(_Dir, "is_new_in", is_new_in),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Permission denied"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert any(d.name == "sub" for d in opened)
+        assert all(d._fd is None for d in opened)
+
+    @pytest.mark.parametrize("kind", ["known", "created"])
+    def test_a_directory_swapped_after_it_was_closed_is_not_used_again(
+        self, tmp_path: Path, kind: str
+    ):
+        # With no directories kept open, "a" is closed once the next one is used and
+        # opened again on rollback; by then someone has put the user's "private" there.
+        if kind == "known":
+            (tmp_path / "a").mkdir()
+            (tmp_path / "a" / "w.bin").write_bytes(b"old")
+        (tmp_path / "private").mkdir()
+        (tmp_path / "private" / "notes.txt").write_bytes(b"mine")
+        names = ["a/w.bin", "d0/x.bin", "d1/x.bin"]
+        urls = {name: f"https://storage/{i}" for i, name in enumerate(names)}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def swap_then_fail(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name.startswith("file-") and dst.path.name == "d1":
+                (tmp_path / "a").rename(tmp_path / "a-moved")
+                (tmp_path / "private").rename(tmp_path / "a")
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_move(self, name, dst, dst_name)
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_download._Tree, "MAX_OPEN", 0),
+            patch.object(_Dir, "move", swap_then_fail),
+        ):
+            with pytest.raises(WeightsDownloadError, match="not entirely undone") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "were restored" not in str(raised.value)
+        # The directory swapped in is left as it was.
+        assert sorted(p.name for p in (tmp_path / "a").iterdir()) == ["notes.txt"]
+        assert (tmp_path / "a" / "notes.txt").read_bytes() == b"mine"
+        if kind == "known":
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old"
+            assert "a/w.bin as backup-0" in str(raised.value)
+        else:
+            assert "these new files could not be removed: a/w.bin" in str(raised.value)
+        assert not (tmp_path / "d0" / "x.bin").exists()
+
+    @pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+    @pytest.mark.parametrize("outcome", ["succeeds", "fails"])
+    def test_a_filesystem_whose_listings_lag_is_supported(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, outcome: str
+    ):
+        (tmp_path / "weights").mkdir()
+        (tmp_path / "weights" / "a.bin").write_bytes(b"old a")
+        (tmp_path / "b.bin").write_bytes(b"old b")
+        urls = {"weights/a.bin": "https://storage/a", "b.bin": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if outcome == "fails" and name == "file-1":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            if outcome == "fails" and name == "backup-0":
+                raise PermissionError(errno.EACCES, "in use")
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new a", "https://storage/b": b"new b"}
+        with (
+            _patched(service_client, bodies),
+            _lagging_listings(),
+            patch.object(_Dir, "move", move),
+        ):
+            if outcome == "succeeds":
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises(WeightsDownloadError, match=r"b\.bin as backup-0"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "Failed to remove the staging directory" not in caplog.text
+        if outcome == "succeeds":
+            assert not list(tmp_path.glob(".*.download"))
+            assert (tmp_path / "b.bin").read_bytes() == b"new b"
+        else:
+            # The original that could not be put back is kept, with the manifest.
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old b"
+            assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "b.bin"
+            assert (tmp_path / "weights" / "a.bin").read_bytes() == b"old a"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="the path is longer than MAX_PATH")
+    def test_a_path_deeper_than_the_recursion_limit_is_downloaded(self, tmp_path: Path):
+        parts = ["d"] * 150
+        service_client, _, _ = _clients(
+            _urls_response({"/".join([*parts, "w.bin"]): "https://s/w"})
+        )
+        limit = sys.getrecursionlimit()
+        with _patched(service_client, {"https://s/w": b"new"}):
+            sys.setrecursionlimit(len(inspect.stack(0)) + 100)
+            try:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            finally:
+                sys.setrecursionlimit(limit)
+
+        assert tmp_path.joinpath(*parts, "w.bin").read_bytes() == b"new"
+
+    def test_a_file_that_cannot_be_fstat_ed_is_found_by_name(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if file_ops_mode:
+            pytest.skip("only the path fallback (Windows) meets this")
+        # CPython 3.12.0 on Windows cannot fstat a file on FAT or exFAT.
+        (tmp_path / "a.bin").write_bytes(b"old")
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        real_fstat = os.fstat
+
+        def fstat(fd: int) -> os.stat_result:
+            found = real_fstat(fd)
+            if stat.S_ISREG(found.st_mode):
+                raise OSError(errno.EINVAL, "The parameter is incorrect")
+            return found
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(os, "fstat", fstat),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.bin").read_bytes() == b"new"
+
+
+class TestManifest:
+    def test_names_are_readable_and_read_back_the_same(self, tmp_path: Path):
+        readable, undecodable = "\u6a21\u578b/\u6743\u91cd.bin", "caf\udce9.bin"
+        staged = [
+            _Staged(tuple(readable.split("/")), "file-0", "backup-0"),
+            _Staged((undecodable,), "file-1", "backup-1"),
+        ]
+        with _Dir.open(tmp_path) as directory:
+            _write_manifest(directory, staged)
+
+        raw = (tmp_path / "manifest.json").read_bytes()
+        assert readable.encode() in raw
+        assert json.loads(raw.decode()) == {
+            "file-0": readable,
+            "backup-0": readable,
+            "file-1": undecodable,
+            "backup-1": undecodable,
+        }
 
 
 class TestTrainingAndSamplerCheckpoints:
@@ -412,20 +6809,19 @@ class TestTrainingAndSamplerCheckpoints:
             == [call(EXPORT_PATH, 3600)] * 3
         )
 
-    def test_a_failed_ttl_renewal_does_not_stop_the_download(self, tmp_path: Path):
+    def test_failed_ttl_renewals_do_not_stop_the_download(self, tmp_path: Path):
         service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
-        rest_client.set_checkpoint_ttl_from_tinker_path.side_effect = [
-            _future(None),
-            RuntimeError("busy"),
-            _future(None),
-        ]
+        # Every renewal fails, including the one made when the URLs are signed.
+        rest_client.set_checkpoint_ttl_from_tinker_path.side_effect = RuntimeError("busy")
 
+        # Eight one-byte chunks at 400 s each: a failed renewal is still retried only
+        # every 600 s (after 800, 1600, 2400 and 3200 s), not on every chunk.
         with _slow_clock(seconds_per_read=400) as advance:
-            with _patched(service_client, {"https://storage/a": b"abcd"}, on_read=advance):
+            with _patched(service_client, {"https://storage/a": b"abcdefgh"}, on_read=advance):
                 download(tinker_path=SAMPLER_PATH, output_dir=str(tmp_path))
 
-        assert (tmp_path / "a.bin").read_bytes() == b"abcd"
-        assert rest_client.set_checkpoint_ttl_from_tinker_path.call_count == 3
+        assert (tmp_path / "a.bin").read_bytes() == b"abcdefgh"
+        assert rest_client.set_checkpoint_ttl_from_tinker_path.call_count == 5
 
     def test_cleanup_failures_do_not_mask_success(self, tmp_path: Path):
         service_client, rest_client, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
@@ -471,6 +6867,41 @@ class TestSetup:
         constructor.assert_called_once_with(base_url="https://tinker.example.com")
 
 
+class _RedirectingHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/weights":
+            body = b"weights"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        targets = {"/to-ftp": "ftp://127.0.0.1/weights", "/to-http": "/weights"}
+        self.send_response(302)
+        self.send_header("Location", targets[self.path])
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        return None
+
+
+@pytest.fixture
+def redirecting_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """A local HTTP server that redirects; yields its base URL."""
+    for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 class TestRedirects:
     def _redirect(self, newurl: str) -> urllib.request.Request | None:
         request = urllib.request.Request("https://storage/a")
@@ -478,10 +6909,10 @@ class TestRedirects:
             request, io.BytesIO(), 302, "Found", http.client.HTTPMessage(), newurl
         )
 
-    @pytest.mark.parametrize("newurl", ["ftp://storage/a", "file:///etc/passwd"])
-    def test_refuses_a_redirect_away_from_http(self, newurl: str):
+    def test_refuses_a_redirect_away_from_http(self):
+        # urllib itself follows a redirect to ftp:// (it refuses other schemes earlier).
         with pytest.raises(WeightsDownloadError, match="non-HTTP"):
-            self._redirect(newurl)
+            self._redirect("ftp://storage/a")
 
     def test_follows_a_redirect_to_https(self):
         redirected = self._redirect("https://mirror/a")
@@ -494,3 +6925,76 @@ class TestRedirects:
 
         build_opener.assert_called_once_with(_HttpOnlyRedirectHandler)
         build_opener.return_value.open.assert_called_once_with("https://storage/a", timeout=60)
+
+
+class TestLeftoverStaging:
+    """Staging directories left by a download that was killed before cleaning up."""
+
+    def _download_one_file(self, out: Path) -> None:
+        service_client, _, _ = _clients(_urls_response({"a.bin": "https://storage/a"}))
+        with _patched(service_client, {"https://storage/a": b"x"}):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+    def test_a_leftover_staging_directory_is_kept_and_named_in_a_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ):
+        (tmp_path / ".0123456789abcdef.download").mkdir()
+        (tmp_path / ".0123456789abcdef.download" / "backup-0").write_bytes(b"original")
+
+        with caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"):
+            self._download_one_file(tmp_path)
+
+        assert (tmp_path / ".0123456789abcdef.download" / "backup-0").read_bytes() == b"original"
+        assert ".0123456789abcdef.download" in caplog.text
+        assert "manifest.json" in caplog.text
+        assert f"Trust them only if no other user can write to {tmp_path.resolve()}" in (
+            caplog.text
+        )
+        assert (tmp_path / "a.bin").read_bytes() == b"x"
+
+    def test_no_warning_without_leftovers(self, tmp_path: Path, caplog: pytest.LogCaptureFixture):
+        (tmp_path / ".cache.download").mkdir()
+
+        with caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"):
+            self._download_one_file(tmp_path)
+            self._download_one_file(tmp_path)
+
+        assert caplog.text == ""
+        assert sorted(p.name for p in tmp_path.iterdir()) == [".cache.download", "a.bin"]
+
+
+class TestIsLink:
+    def test_symlinks_and_junctions_are_links_and_directories_are_not(self):
+        directory = MagicMock(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0)
+        symlink = MagicMock(st_mode=stat.S_IFLNK | 0o777, st_reparse_tag=0)
+        junction = MagicMock(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0xA0000003)
+        assert not _is_link(directory)
+        assert _is_link(symlink)
+        assert _is_link(junction)
+        assert not _is_link(os.stat(".", follow_symlinks=False))
+
+
+class TestContentLength:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [("5", 5), ("0", 0), (None, None), ("5, 5", None), ("abc", None), ("-1", None)],
+    )
+    def test_parses_valid_lengths_and_ignores_malformed_ones(
+        self, value: str | None, expected: int | None
+    ):
+        assert _content_length(value) == expected
+
+
+class TestRedirectsOverHTTP:
+    def test_a_redirect_to_ftp_is_refused(self, redirecting_server: str, tmp_path: Path):
+        with _Dir.open(tmp_path) as directory:
+            with pytest.raises(WeightsDownloadError, match="redirect to a non-HTTP URL"):
+                _download_file(f"{redirecting_server}/to-ftp", directory, "staged", "a.bin")
+
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_redirect_to_http_is_followed(self, redirecting_server: str, tmp_path: Path):
+        with _Dir.open(tmp_path) as directory:
+            _download_file(f"{redirecting_server}/to-http", directory, "staged", "a.bin")
+
+        assert (tmp_path / "staged").read_bytes() == b"weights"

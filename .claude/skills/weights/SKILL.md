@@ -58,6 +58,7 @@ adapter_dir = weights.download(
 )
 # Returns: path to the directory holding the files
 ```
+Files are staged in a hidden `.<random>.download` directory inside `output_dir` and moved into place together, so a failed download leaves existing files as they were (but when it finds an entry it did not expect where a file goes, as when another download is moving files in at the same time, the files it moved in stay, with the originals in the staging directory, all named in the error: download again to finish, then delete that directory). Replacing a checkpoint needs room for both copies. Use an `output_dir` only you can write to, and run one download into it at a time.
 
 ### `weights.build_hf_model()`
 Merges a LoRA adapter into a base model, producing a full HuggingFace model.
