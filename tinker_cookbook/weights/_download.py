@@ -1327,6 +1327,8 @@ class _Tree:
         while start and rel[:start] not in self._open:
             start -= 1
         directory = self._used(rel[:start]) if start else self._root
+        if start and directory._fd is None:
+            self.check_in_place(rel[:start])
         for depth in range(start + 1, len(rel) + 1):
             self._open[rel[:depth]] = self._open_checked(directory, rel[:depth], create)
             held = self._held.pop(rel[:depth], None)
@@ -1334,6 +1336,22 @@ class _Tree:
                 held.close()  # Open here now, the directory is held by this.
             directory = self._used(rel[:depth])
         return directory
+
+    def check_in_place(self, rel: tuple[str, ...]) -> None:
+        """With paths, which find a directory by its path again each time it is used,
+        fail unless the directory *rel* (not the root) is still the one opened or made
+        there: one renamed since, and another put in its place, would get the rest of
+        its files, and have its own replaced by an undone move. That narrows the race
+        (see _Dir)."""
+        try:
+            found = self._root.path.joinpath(*rel).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            found = None
+        if _identity(found) != self._known.get(rel):
+            raise OSError(
+                f"{self._root.path.joinpath(*rel)} was renamed or replaced while the "
+                "download ran (or the filesystem renumbered it; try again)"
+            )
 
     def _used(self, rel: tuple[str, ...]) -> _Dir:
         """Mark the open directory *rel* most recently used; close the least if too many."""
@@ -1503,6 +1521,33 @@ class _Placement:
     installed: tuple[int, int] | None = None
     # Whether the rollback left the new file in place on purpose (see _roll_back).
     left_in_place: bool = False
+    # The staged file's (st_dev, st_ino) just before it was moved in, and what it was
+    # found to be then, if it could be looked up (see _is_new_file).
+    identity: tuple[int, int] | None = None
+    staged: os.stat_result | None = None
+
+
+def _is_new_file(placement: _Placement, found: os.stat_result | None) -> bool:
+    """Whether *found*, at *placement*'s destination, looks like the file moved there.
+
+    It does if it has the staged file's type, size and modification time. Its identity
+    does not tell: a file's can change as it moves to another directory (FAT on
+    Windows), and a file made once the new one is removed can be given the one the new
+    file had. Only where the staged file could not be looked up is its identity
+    compared. Another process can put its own file there at any time, also between the
+    move and the lookup after it, or change the new file; one that differs is not taken
+    for the new file, and so is neither removed nor replaced by the rollback.
+    """
+    if found is None:
+        return False
+    staged = placement.staged
+    if staged is None:
+        return _identity(found) == placement.identity
+    return (
+        stat.S_IFMT(found.st_mode) == stat.S_IFMT(staged.st_mode)
+        and found.st_size == staged.st_size
+        and found.st_mtime_ns == staged.st_mtime_ns
+    )
 
 
 def _write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
@@ -1715,7 +1760,8 @@ def _move_all(
                 # an interrupted move below still recognizes it.
                 staged_now: os.stat_result | None = None
                 if staging._fd is None:
-                    if _identity(staging.lstat(file.name)) != file.identity:
+                    placement.staged = staging.lstat(file.name)
+                    if _identity(placement.staged) != file.identity:
                         raise FileNotFoundError(
                             f"{staging.path / file.name}, the staged copy of "
                             f"{'/'.join(file.rel)}, was removed or replaced (or the "
@@ -1725,6 +1771,8 @@ def _move_all(
                     with contextlib.suppress(OSError):
                         staged_now = staging.lstat(file.name)
                         file.identity = _identity(staged_now) or file.identity
+                    placement.staged = staged_now
+                placement.identity = file.identity
                 try:
                     staging.move(file.name, parent, name)
                     placement.moved_in = True
@@ -1747,13 +1795,19 @@ def _move_all(
                                 )
                     raise
                 finally:
-                    # A file's identity can change as it moves to another directory
-                    # (FAT on Windows), so once the rename has taken effect, the file
-                    # there is the new one; when interrupted, it is if it is the same
-                    # file.
-                    there = _identity(parent.lstat(name))
-                    if placement.moved_in or there == file.identity:
-                        placement.installed = there
+                    # Once the rename has taken effect, or when interrupted around it,
+                    # the file there is the new one only if it looks like it: another
+                    # process may have put its own there since (see _is_new_file).
+                    there = parent.lstat(name)
+                    if _is_new_file(placement, there):
+                        placement.installed = _identity(there)
+            if root._fd is None:
+                # With paths, a directory renamed as the last of its files moved in (after
+                # tree.get checked it) can have them split between it and another put in
+                # its place: each must still be the one they went into.
+                for rel in moved_to:
+                    if rel:
+                        tree.check_in_place(rel)
         except BaseException as e:
             # An entry where a file goes that this download did not expect (see the
             # checks above), or a directory made where it was to make one: another
@@ -1805,15 +1859,24 @@ def _roll_back(
     """
     failed: list[_Placement] = []
     for placement in reversed(placements):
+        if placement.backup is None and placement.installed is None and not placement.moved_in:
+            # Nothing was changed there, even if its directory can no longer be reached.
+            continue
         name = placement.rel[-1]
         try:
             parent = tree.get(placement.rel[:-1])
-            there = _identity(parent.lstat(name))
+            found = parent.lstat(name)
+            there = _identity(found)
             if placement.moved_in and placement.installed is None:
                 # Interrupted before its identity was taken: the file there is the new
-                # one, as it is once the move has taken effect.
+                # one, as it is once the move has taken effect, if it looks like it.
                 placement.installed = there
-            ours = placement.installed is not None and there == placement.installed
+            # Not one another process has put there since (see _is_new_file).
+            ours = (
+                placement.installed is not None
+                and there == placement.installed
+                and _is_new_file(placement, found)
+            )
             if placement.backup is not None:
                 if staging.lstat(placement.backup) is None:
                     failed.append(placement)  # Something else removed it from staging.

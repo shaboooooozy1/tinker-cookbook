@@ -3876,6 +3876,7 @@ class TestExternalWeights:
         # (a file a teammate wrote into a shared output dir).
         (tmp_path / "a.json").write_bytes(b"old-a")
         (tmp_path / "b.json").write_bytes(b"old-b")
+        original = os.lstat(tmp_path / "a.json").st_ino
         urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
         real_move, real_lstat = _Dir.move, _Dir.lstat
@@ -3893,7 +3894,7 @@ class TestExternalWeights:
                 values = list(found)
                 values[1] += 1000  # st_ino
                 return os.stat_result(values)
-            if name in ("a.json", "backup-0") and found is not None and staging.endswith("-theirs"):
+            if found is not None and found.st_ino == original and staging.endswith("-theirs"):
                 values = list(found)
                 values[4] += 1  # st_uid
                 return os.stat_result(values)
@@ -5504,6 +5505,63 @@ class TestExternalWeights:
         assert (tmp_path / "sub" / "model.bin").read_bytes() == b"mine"
         assert sorted(p.name for p in (tmp_path / "sub").iterdir()) == ["model.bin"]
 
+    @pytest.mark.parametrize("when", ["after-a", "after-c", "as-d-moves-in"])
+    def test_a_directory_renamed_as_files_are_moved_in_does_not_split_them(
+        self, tmp_path: Path, file_ops_mode: bool, when: str
+    ):
+        # Another process renames sub as the files are moved into it, and puts a
+        # directory of its own in its place. With descriptors, they all go into the
+        # renamed one, as if it had been renamed once the download finished. With paths,
+        # which find sub by its name again for each file, the rest would go into the
+        # other one, and an undone move could replace its files: the move fails instead
+        # (also once the last file is in), and leaves that directory alone.
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "a.bin").write_bytes(b"old-a")
+        names = ["a.bin", "b/c.bin", "d.bin"]
+        urls = {f"sub/{name}": f"https://storage/{name}" for name in names}
+        service_client, _, _ = _clients(_urls_response(urls))
+        trigger = {"after-a": "a.bin", "after-c": "c.bin", "as-d-moves-in": "d.bin"}[when]
+        real_move = _Dir.move
+
+        def theirs_in_place_of_sub() -> None:
+            (tmp_path / "sub").rename(tmp_path / "renamed")
+            (tmp_path / "sub").mkdir()
+            (tmp_path / "sub" / "a.bin").write_bytes(b"theirs")
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            renaming = name.startswith("file-") and dst_name == trigger
+            if renaming and when == "as-d-moves-in":
+                theirs_in_place_of_sub()
+            real_move(self, name, dst, dst_name)
+            if renaming and when != "as-d-moves-in":
+                theirs_in_place_of_sub()
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_Dir, "move", move),
+        ):
+            message = ""
+            if file_ops_mode:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises(WeightsDownloadError, match="was renamed or replaced") as raised:
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+                message = str(raised.value)
+
+        theirs = sorted(p.name for p in (tmp_path / "sub").iterdir())
+        assert (tmp_path / "sub" / "a.bin").read_bytes() == b"theirs"
+        if file_ops_mode:
+            assert theirs == ["a.bin"]
+            for name in names:
+                assert (tmp_path / "renamed" / name).read_bytes() == b"new"
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["renamed", "sub"]
+        else:
+            # Only the file moved in after the last check is there.
+            assert theirs == (["a.bin", "d.bin"] if when == "as-d-moves-in" else ["a.bin"])
+            assert "sub/a.bin as backup-0" in message
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old-a"
+
     def test_a_new_parent_swapped_for_a_link_is_not_followed(
         self, tmp_path: Path, file_ops_mode: bool
     ):
@@ -5892,6 +5950,62 @@ class TestExternalWeights:
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
         assert (tmp_path / "a.json").read_bytes() == b"other download's a"
+        if with_originals:
+            assert (tmp_path / "b.json").read_bytes() == b"old b"
+            assert "a.json as backup-0" in str(raised.value)
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old a"
+        else:
+            assert not (tmp_path / "b.json").exists()
+
+    @pytest.mark.parametrize("with_originals", [False, True])
+    @pytest.mark.parametrize("how", ["replaced", "removed_then_made", "rewritten"])
+    def test_a_file_written_where_a_new_one_has_just_moved_in_is_left_alone_on_rollback(
+        self, tmp_path: Path, with_originals: bool, how: str
+    ):
+        # Just after this download moves its a.json in, before it looks the file up,
+        # another process replaces it, removes it (and later puts its own there, which
+        # can be given the same inode number), or writes into it.
+        if with_originals:
+            (tmp_path / "a.json").write_bytes(b"old a")
+            (tmp_path / "b.json").write_bytes(b"old b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+        written: list[str] = []
+
+        def write_theirs(path: Path) -> None:
+            # Another download of the checkpoint: as many bytes, written at another time.
+            path.write_bytes(b"new A")
+            os.utime(path, ns=(10**18, 10**18))
+            if path.name == "other":
+                path.replace(tmp_path / "a.json")
+            written.append(how)
+
+        def other_writer_then_move_fails(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                if how == "removed_then_made":
+                    write_theirs(tmp_path / "a.json")
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+            if dst_name == "a.json" and name.startswith("file-"):
+                if how == "replaced":
+                    write_theirs(tmp_path / "other")
+                elif how == "rewritten":
+                    write_theirs(tmp_path / "a.json")
+                else:
+                    (tmp_path / "a.json").unlink()
+
+        bodies = {"https://storage/a": b"new a", "https://storage/b": b"new b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", other_writer_then_move_fails),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert written == [how]
+        assert (tmp_path / "a.json").read_bytes() == b"new A"
         if with_originals:
             assert (tmp_path / "b.json").read_bytes() == b"old b"
             assert "a.json as backup-0" in str(raised.value)
