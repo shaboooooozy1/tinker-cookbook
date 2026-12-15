@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import functools
 import http.client
 import json
 import logging
@@ -83,9 +84,13 @@ _FD_OPS = (
     and {os.open, os.mkdir, os.rename, os.unlink, os.rmdir, os.stat} <= os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
 )
-# macOS's acl_type_t of the ACLs it keeps, and the flag of an ACL entry that applies only
-# to what is made in the directory (sys/acl.h).
+# macOS's acl_type_t of the ACLs it keeps, and the flags of an ACL entry that files and
+# directories made in the directory inherit, that what they inherit is not passed on
+# further, and that it applies only to what is made in the directory (sys/acl.h).
 _ACL_TYPE_EXTENDED = 0x100
+_ACL_ENTRY_FILE_INHERIT = 1 << 5
+_ACL_ENTRY_DIRECTORY_INHERIT = 1 << 6
+_ACL_ENTRY_LIMIT_INHERIT = 1 << 7
 _ACL_ENTRY_ONLY_INHERIT = 1 << 8
 # The flag of a statfs on macOS for a filesystem stored on this machine (sys/mount.h).
 _MNT_LOCAL = 0x1000
@@ -135,12 +140,16 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     permission to rename entries in each directory that receives a file. Being created
     in the staging directory, the files get the group, mode and ACL (from its default
     ACL) that a file created directly in *output_dir* gets (in a setgid *output_dir*,
-    its group), not those a subdirectory with another group or default ACL would give,
-    and a file that is replaced does not keep its own. If the process is killed while
-    files are moved into place, *output_dir* can be left with some new files, some
-    original ones and some missing: the originals stay in the staging directory, whose
-    ``manifest.json`` says which file each one is, and the next download into the same
-    *output_dir* logs a warning naming it (if it can list *output_dir*).
+    its group), not those a subdirectory with another group, default ACL or (on macOS)
+    ACL entries that files inherit would give, and a file that is replaced does not keep
+    its own. On macOS, the download is refused where *output_dir*'s ACL has entries that
+    files made in it inherit but a directory made in it would not pass on to its files
+    (file_inherit without directory_inherit, or limit_inherit), as the files staged would
+    not get them. If the process is killed while files are moved into place, *output_dir*
+    can be left with some new files, some original ones and some missing: the originals
+    stay in the staging directory, whose ``manifest.json`` says which file each one is,
+    and the next download into the same *output_dir* logs a warning naming it (if it can
+    list *output_dir*).
 
     *output_dir* and the directories above it are trusted: a symlink in that path is
     followed. Inside it, the download checks that each directory it writes into is the
@@ -158,15 +167,16 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     be told apart from your own layout: prefer an *output_dir* only you can write. On a
     filesystem with fixed modes, where the staging directory cannot be made private, the
     download is refused unless everyone who could change it can already rename and
-    replace the entries of *output_dir*, and enter each directory in it that files go into.
+    replace the entries of *output_dir*, and everyone who could enter it can enter each
+    directory in *output_dir* that files go into.
     So it is on macOS where the entries of an ACL that the staging directory inherits
     from *output_dir* (which apply whatever its mode) cannot be made inherit-only,
     applying just to the files made in it, or are left as they are because a server
     decides access (an SMB share whose ACLs the Mac shows): only modes being compared,
     each class of other users whose mode bits let them enter *output_dir* must then be
     let write to it too, and it must not be sticky if anyone but its owner can enter it
-    (as with 0700, 0770 or 0777). Nor are the entries of the ACLs of *output_dir* and
-    the directories in it looked at: a user they let search *output_dir*, but not a
+    (as with 0700, 0770 or 0777). Nor is it looked at whom the ACLs of *output_dir* and the
+    directories in it let in: a user they let search *output_dir*, but not a
     directory files go into, can read the originals moved aside from it through the
     staging directory, as far as each file's own mode (or, on a share, its own ACL) lets
     them; and one they let search *output_dir* but not replace its entries, whom an entry
@@ -358,7 +368,7 @@ def _download_external_weights(
             opened: dict[tuple[str, ...], _Dir] = {}
             staged: list[_Staged] = []
             # The names in staging of the originals a failed move could not put back (of
-            # all it moved aside, if undoing it was interrupted).
+            # all it moved aside, if undoing it was interrupted or the move succeeded).
             kept: list[str] = []
             succeeded = False
             try:
@@ -367,7 +377,7 @@ def _download_external_weights(
                 # there, unless a tracer such as a debugger's runs Python code in
                 # between), so from the moment it exists the cleanup below removes it.
                 staging = root.new_staging_subdir()
-                if _others_can_change(staging):
+                if _others_can_search(staging):
                     # Before anything is downloaded into it.
                     root._check_searchable_below(staging, found_dirs)
                 # In path order, so that files in the same directory are moved together.
@@ -836,10 +846,25 @@ def _others_can_change(directory: _Dir) -> bool:
     where a directory's mode always allows writing), it is not checked: there the
     identity checks only narrow races.
     """
+    return _others_may(directory, 0o022)
+
+
+def _others_can_search(directory: _Dir) -> bool:
+    """Whether users other than the owner may search *directory*, and so read what is in
+    it as far as each file's own mode lets them. Told as _others_can_change tells whether
+    they may change it: the staging directory can be left searchable by them without
+    being left writable (bindfs with --create-with-perms=go+rX and --chmod-ignore).
+    """
+    return _others_may(directory, 0o011)
+
+
+def _others_may(directory: _Dir, bits: int) -> bool:
+    """Whether the mode of *directory* gives users other than its owner any of *bits*, or
+    entries of its ACL on macOS apply to it (see _others_can_change)."""
     if directory._fd is None:
         return False
     try:
-        return bool(os.fstat(directory._fd).st_mode & 0o022) or _macos_acl(directory._fd)
+        return bool(os.fstat(directory._fd).st_mode & bits) or _macos_acl(directory._fd)
     except OSError:
         return True
 
@@ -898,6 +923,47 @@ def _macos_acl(fd: int, *, inherit_only: bool = False) -> bool:
             if applies and inherit_only and not _server_decides_access(fd):
                 libc.acl_set_fd_np(fd, acl, _ACL_TYPE_EXTENDED)
             return applies
+        finally:
+            libc.acl_free(acl)
+    except (OSError, AttributeError):
+        return True
+
+
+def _macos_acl_not_passed_on(fd: int) -> bool:
+    """Whether the directory *fd*'s ACL on macOS has entries that a file made in it gets
+    but one made in a directory made in it does not (False elsewhere).
+
+    A new directory gets only the entries that inherit to directories, and without
+    their inheritance flags where they are limit_inherit (kauth_acl_inherit in xnu; a
+    Windows server behind an SMB share clears them too, though it passes entries for
+    files alone on, which are counted all the same), so an entry that inherits to files
+    but is not one of those would be missing from the files staged, which keep their ACL
+    when moved: a deny entry would no longer keep that user from reading them. Where the
+    ACL or an entry's flags cannot be read (but for a filesystem that keeps none), it is
+    taken to have such entries.
+    """
+    try:
+        libc = _macos_libc()
+        if libc is None:
+            return False
+        acl = libc.acl_get_fd_np(fd, _ACL_TYPE_EXTENDED)
+        if acl is None:
+            # As in _macos_acl.
+            return ctypes.get_errno() not in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP)
+        try:
+            entry, flags = ctypes.c_void_p(), ctypes.c_void_p()
+            which = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY.
+            while libc.acl_get_entry(acl, which, ctypes.pointer(entry)) == 0:
+                which = -1
+                if libc.acl_get_flagset_np(entry, ctypes.pointer(flags)) != 0:
+                    return True
+                # acl_get_flag_np returns 1 if the flag is set, 0 if not, -1 on error.
+                if libc.acl_get_flag_np(flags, _ACL_ENTRY_FILE_INHERIT) != 0 and (
+                    libc.acl_get_flag_np(flags, _ACL_ENTRY_DIRECTORY_INHERIT) != 1
+                    or libc.acl_get_flag_np(flags, _ACL_ENTRY_LIMIT_INHERIT) != 0
+                ):
+                    return True
+            return False
         finally:
             libc.acl_free(acl)
     except (OSError, AttributeError):
@@ -1117,6 +1183,15 @@ class _Dir:
         if staging._fd is not None:
             try:
                 staging._check_just_created(self)
+                assert self._fd is not None  # The staging directory was opened through it.
+                if _macos_acl_not_passed_on(self._fd):
+                    raise WeightsDownloadError(
+                        f"Cannot stage the download in {self.path}: its ACL has entries "
+                        "that files made in it inherit but a directory made in it does not "
+                        "pass on to its files (file_inherit without directory_inherit, or "
+                        f"limit_inherit), so the files staged in {staging.path} would not "
+                        "get them. Choose an output directory without such entries."
+                    )
                 if _others_can_change(staging):
                     self._check_as_open_as(staging)
             except _NotTheNewDirectory:
@@ -1183,7 +1258,7 @@ class _Dir:
     def _check_searchable_below(
         self, staging: _Dir, dirs: dict[tuple[str, ...], tuple[int, int]]
     ) -> None:
-        """Refuse *staging*, which others can change, unless whoever can reach it can also
+        """Refuse *staging*, which others can search, unless whoever can reach it can also
         search *dirs*: the directories under this one that files go into and those on the
         way to them, each with the (st_dev, st_ino) it was found with.
 
@@ -1383,16 +1458,17 @@ class _Dir:
             raise error(message)
 
     def remove_staging(
-        self, staging: _Dir, *, keep_backups: bool, backups: Iterable[str] = ()
+        self, staging: _Dir, *, keep_backups: bool, backups: Sequence[str] = ()
     ) -> None:
         """Delete *staging*, a subdirectory of this one opened with new_staging_subdir.
 
         Only what the download put there is deleted (staged files, the files or
         symlinks moved aside, and the manifest, last), then the directory itself:
-        nothing is deleted recursively. If *keep_backups* and it holds files moved
-        aside (listed, or found under one of the names *backups*, those of the files a
-        failed move could not put back, or of all it moved aside if undoing it was
-        interrupted: an SMB server can leave a file out of its listings), nothing is
+        nothing is deleted recursively. *backups* are the names of the files moved aside
+        that are left there (those a failed move could not put back, or all it moved
+        aside if undoing it was interrupted, or if it succeeded): an SMB server can
+        leave a file out of its listings (hide unwriteable files), so they are looked up
+        by name too. If *keep_backups* and it holds files moved aside, nothing is
         deleted.
         With directory descriptors, the files are deleted through the staging
         directory's own; with paths, nothing is deleted if another directory has taken
@@ -1409,7 +1485,10 @@ class _Dir:
             or any(_exists(staging, backup) for backup in backups)
         ):
             return
-        # The manifest goes last: until then, it says what the rest is.
+        listed = {entry.lower() for entry in entries}
+        entries += [backup for backup in backups if backup.lower() not in listed]
+        # The manifest goes last: until then, it says what the rest is. So it stays when
+        # an original the listing leaves out cannot be deleted, as staging then does.
         for entry in sorted(entries, key=lambda entry: entry.lower() == _MANIFEST):
             found = staging.lstat(entry) if _is_staged_entry(entry.lower()) else None
             if found is not None and not stat.S_ISDIR(found.st_mode):
@@ -1523,11 +1602,24 @@ class _Dir:
                 os.replace(self.path / name, dst.path / dst_name)
 
     def _mkdir(self, name: str, mode: int) -> None:
-        with _named(self.path / name):
-            if self._fd is not None:
-                os.mkdir(name, mode, dir_fd=self._fd)
-            else:
-                (self.path / name).mkdir(mode)
+        """Make the directory *name*; one made as an interrupt comes in is removed again."""
+        # A signal that comes in as the directory is made is raised once mkdir has
+        # returned, at the next point where Python runs signal handlers (as the call into
+        # C returns), before Python code could note that it did, and the caller could then
+        # not tell the directory from one another process made. So C code notes it:
+        # list.extend appends what mkdir, called through map, returns before control comes
+        # back to Python code. Once noted, the directory there is taken to be the one just
+        # made.
+        made: list[None] = []
+        try:
+            with _named(self.path / name):
+                path = name if self._fd is not None else self.path / name
+                made.extend(map(functools.partial(os.mkdir, mode=mode, dir_fd=self._fd), [path]))
+        except BaseException:
+            if made:
+                with contextlib.suppress(OSError):
+                    self._rmdir(name)
+            raise
 
 
 def _is_staged_entry(name: str) -> bool:
@@ -1639,8 +1731,17 @@ class _Tree:
                 raise self._made_already(parent, rel) from e
             self._made[rel] = None
             # Read before it is opened, which can fail, so that remove_made knows it.
-            with contextlib.suppress(OSError):
+            try:
                 self._made[rel] = _identity(parent.lstat(name))
+            except OSError:
+                pass
+            except BaseException:
+                # Interrupted before it is known: the directory there is taken to be the
+                # one just made, as it is once read (see _Dir._mkdir), and removed now, as
+                # remove_made could not tell it from one another process made.
+                with contextlib.suppress(OSError):
+                    parent._rmdir(name)
+                raise
         try:
             directory = parent.subdir(name)
         except FileNotFoundError as e:
@@ -1811,16 +1912,16 @@ def _is_new_file(placement: _Placement, found: os.stat_result | None) -> bool:
     """Whether *found*, at *placement*'s destination, looks like the file moved there.
 
     It does if it has the staged file's type, size and modification time, as they were
-    just before the move (or just after it, where the staged file could not be looked
-    up before). Its identity does not tell: a file's can change as it moves to another
-    directory (FAT on Windows), and a file made once the new one is removed can be
-    given the one the new file had. Only where the staged file could be looked up
-    neither before nor after the move is its identity compared. Another process can
-    put its own file there at any time, also between the move and the lookup after it,
-    or change the new file; one that differs when the rollback looks it up is not taken
-    for the new file, and so is neither removed nor replaced. One put there after that
-    lookup still can be: nothing removes or replaces a file only if it is still the one
-    that was looked up.
+    just before the move (or just after it, under its number, where the staged file
+    could not be looked up before). Its identity does not tell: a file's can change as
+    it moves to another directory (FAT on Windows), and a file made once the new one is
+    removed can be given the one the new file had. Only where the staged file could be
+    looked up neither before the move nor, under its number, after it is its identity
+    compared. Another process can put its own file there at any time, also between the
+    move and the lookup after it, or change the new file; one that differs when the
+    rollback looks it up is not taken for the new file, and so is neither removed nor
+    replaced. One put there after that lookup still can be: nothing removes or replaces
+    a file only if it is still the one that was looked up.
     """
     if found is None:
         return False
@@ -2201,10 +2302,16 @@ def _move_all(
                     placement.moved_in = same
                     if same:
                         placement.installed = _identity(there)
-                        if placement.staged is None and (settled or _is_new_file(placement, there)):
-                            # Known by its number alone so far, or, renumbered as it
-                            # moved, by staging no longer holding it: also by how it
-                            # looks now, in case another process writes into it in place.
+                        if placement.staged is None and _is_new_file(placement, there):
+                            # Known by its number alone so far: also by how it looks
+                            # now, in case another process writes into it in place. Not
+                            # by how an entry under another number looks, even once
+                            # staging no longer holds the staged file (renumbered as it
+                            # moved, as on FAT or sshfs): another process may have put
+                            # its own there since the move took effect, and how the new
+                            # file looked is not known to tell the two apart. The
+                            # rollback leaves such an entry in place, and names it, as
+                            # after a move that returned.
                             placement.staged = there
             if root._fd is None:
                 # With paths, a directory renamed as the last of its files moved in (after
@@ -2213,6 +2320,10 @@ def _move_all(
                 for rel in moved_to:
                     if rel:
                         tree.check_in_place(rel)
+            # Every original moved aside is left in staging, to be deleted with it: by name
+            # as well, as a server can leave one out of its listings (see
+            # _Dir.remove_staging).
+            kept.extend(p.backup for p in placements if p.backup is not None)
         except BaseException as e:
             # An entry where a file goes that this download did not expect (see the
             # checks above), or a directory made where it was to make one: another
@@ -2599,7 +2710,16 @@ def _download_file(
         raise network_error(e) from e
     received = 0
     with response, directory.create_file(file_name) as f:
-        expected = _content_length(response.headers.get("Content-Length"))
+        # All the fields: http.client reads only the first, and ignores a list of lengths.
+        fields = response.headers.get_all("Content-Length")
+        try:
+            expected = _content_length(fields)
+        except ValueError:
+            raise WeightsDownloadError(
+                f"Failed to download {name!r}: the server sent a malformed Content-Length "
+                f"({', '.join(fields or [])!r}), so whether all of it arrived cannot be "
+                "checked. Try downloading again."
+            ) from None
         while True:
             try:
                 # read1, not read: read waits for a whole chunk, however long the body
@@ -2638,10 +2758,21 @@ def _download_file(
     return (found.st_dev, found.st_ino)
 
 
-def _content_length(value: str | None) -> int | None:
-    """Parse a Content-Length header; None if it is missing or malformed."""
-    try:
-        length = int(value) if value is not None else None
-    except ValueError:
+def _content_length(fields: Sequence[str] | None) -> int | None:
+    """The length the Content-Length *fields* give; None if there are none.
+
+    A list of one length repeated, as an intermediary that joins repeated fields sends
+    (RFC 9110, section 8.6), gives that length. Raises ValueError for any other value:
+    lengths that differ, or text that is not a length, leave the body's length unknown,
+    and a response framed so is to be discarded (RFC 9112, section 6.3).
+    """
+    if not fields:
         return None
-    return length if length is not None and length >= 0 else None
+    parts = [part.strip(" \t") for field in fields for part in field.split(",")]
+    if not all(re.fullmatch(r"[0-9]+", part) for part in parts):
+        raise ValueError(f"not a length: {fields!r}")
+    # int raises ValueError too for more digits than sys.get_int_max_str_digits allows.
+    lengths = {int(part) for part in parts}
+    if len(lengths) != 1:
+        raise ValueError(f"lengths that differ: {fields!r}")
+    return lengths.pop()
