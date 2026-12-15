@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import http.client
 import http.server
@@ -14,6 +15,7 @@ import stat
 import struct
 import sys
 import threading
+import traceback
 import urllib.error
 import urllib.request
 import zlib
@@ -201,6 +203,18 @@ def _shared_staging(
         yield
 
 
+def _restat(values: list[int | float], found: os.stat_result) -> os.stat_result:
+    """*values* (the 10 integer fields) as a stat result keeping *found*'s other fields:
+    os.stat_result(values) alone sets st_mtime_ns and the rest to None."""
+    extra = {
+        name: getattr(found, name)
+        for name in dir(found)
+        if name.startswith("st_")
+        and name not in ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size")
+    }
+    return os.stat_result(values, extra)
+
+
 def _resembling(
     found: os.stat_result, original: os.stat_result, *, dev: int = 0, uid: int = 0
 ) -> os.stat_result:
@@ -209,7 +223,7 @@ def _resembling(
     values[1] = original.st_ino
     values[2] = original.st_dev + dev
     values[4] = original.st_uid + uid
-    return os.stat_result(values)
+    return _restat(values, found)
 
 
 # A POSIX default ACL (system.posix_acl_default, version 2) that lets uid 4242 in.
@@ -300,6 +314,214 @@ def _give_group(path: Path, group: int) -> None:
         if e.errno not in (errno.EINVAL, errno.EPERM):
             raise
         pytest.skip("cannot give a directory another group here")
+
+
+# The flags of an entry of a macOS ACL (sys/acl.h, sys/kauth.h).
+_INHERITED, _FILE_INHERIT, _DIRECTORY_INHERIT, _LIMIT_INHERIT, _ONLY_INHERIT = (
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    1 << 8,
+)
+# A user other than the current one, in neither its group nor the output dir's.
+_OTHER_UID = 4242
+
+
+class _MacAcls:
+    """Extended ACLs as macOS keeps them, by (st_dev, st_ino), and the functions of its C
+    library (Libc's posix1e/acl_*.c) that read and change them, as ctypes returns them.
+
+    Entries are (uid, "allow" or "deny", rights, flags). As the kernel does
+    (bsd/kern/kern_authorization.c), a directory or file made in a directory with an ACL
+    inherits the entries that inherit to it, with only_inherit cleared and inherited set
+    (and the inheritance flags cleared from those limit_inherit and any a file gets), and
+    has no ACL if none do; and an inherit-only entry is skipped when access is decided,
+    before the mode is. acl_get_fd_np returns a copy, or NULL with ENOENT where there is
+    none; a flagset is the entry's own flags (acl_get_flagset_np points into it); and
+    acl_set_fd_np fails with *refuse*, if given (a filesystem that does not store it).
+    """
+
+    def __init__(self, refuse: int | None = None):
+        self.acls: dict[tuple[int, int] | None, list[tuple[int, str, frozenset[str], int]]] = {}
+        self.refuse = refuse
+        # acl_t handles not yet freed, and every handle to an acl_t, entry or flagset.
+        self.live: set[int] = set()
+        self._objects: dict[int, Any] = {}
+        # Run as the download first reads an ACL.
+        self.on_read: Callable[[], None] | None = None
+
+    def _new(self, obj: Any) -> int:
+        handle = 0x1000 + 8 * len(self._objects)
+        self._objects[handle] = obj
+        return handle
+
+    def _get(self, pointer: Any) -> Any:
+        return self._objects[getattr(pointer, "value", pointer)]
+
+    def acl_get_fd_np(self, fd: int, acl_type: int) -> int | None:
+        if self.on_read is not None:
+            on_read, self.on_read = self.on_read, None
+            on_read()
+        if acl_type != 0x100:  # ACL_TYPE_EXTENDED
+            ctypes.set_errno(errno.EINVAL)
+            return None
+        try:
+            entries = self.acls.get(_identity(os.fstat(fd)))
+        except OSError as e:
+            ctypes.set_errno(e.errno or 0)
+            return None
+        if entries is None:
+            ctypes.set_errno(errno.ENOENT)
+            return None
+        handle = self._new({"entries": [list(entry) for entry in entries], "last": -1})
+        self.live.add(handle)
+        return handle
+
+    def acl_get_entry(self, acl: Any, entry_id: int, entry_p: Any) -> int:
+        found = self._get(acl)
+        index = {0: 0, -1: found["last"] + 1, -2: len(found["entries"]) - 1}.get(entry_id, entry_id)
+        if not 0 <= index < len(found["entries"]):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+        found["last"] = index
+        entry_p.contents.value = self._new(found["entries"][index])
+        return 0
+
+    def acl_get_flagset_np(self, obj: Any, flagset_p: Any) -> int:
+        flagset_p.contents.value = self._new(self._get(obj))
+        return 0
+
+    def acl_get_flag_np(self, flagset: Any, flag: int) -> int:
+        return 1 if self._get(flagset)[3] & flag else 0
+
+    def acl_add_flag_np(self, flagset: Any, flag: int) -> int:
+        self._get(flagset)[3] |= flag
+        return 0
+
+    def acl_set_flagset_np(self, obj: Any, flagset: Any) -> int:
+        self._get(obj)[3] = self._get(flagset)[3]
+        return 0
+
+    def acl_set_fd_np(self, fd: int, acl: Any, acl_type: int) -> int:
+        if self.refuse is not None:
+            ctypes.set_errno(self.refuse)
+            return -1
+        entries = self._get(acl)["entries"]
+        self.acls[_identity(os.fstat(fd))] = [tuple(entry) for entry in entries]
+        return 0
+
+    def acl_free(self, obj: Any) -> int:
+        self.live.discard(getattr(obj, "value", obj))
+        return 0
+
+    def inherit(self, parent: os.stat_result, made: os.stat_result) -> None:
+        isdir = stat.S_ISDIR(made.st_mode)
+        entries = []
+        for uid, kind, rights, flags in self.acls.get(_identity(parent), []):
+            if flags & (_DIRECTORY_INHERIT if isdir else _FILE_INHERIT):
+                flags = (flags | _INHERITED) & ~_ONLY_INHERIT
+                if flags & _LIMIT_INHERIT or not isdir:
+                    flags &= ~(_FILE_INHERIT | _DIRECTORY_INHERIT | _LIMIT_INHERIT)
+                entries.append((uid, kind, rights, flags))
+        if entries:
+            self.acls[_identity(made)] = entries
+
+    def lets(self, path: Path, uid: int, *rights: str) -> bool:
+        """Whether *uid*, neither the owner of *path* nor in its group, may do all of
+        *rights* (list, search, add_file, delete_child) to it."""
+        found = os.stat(path)
+        wanted = set(rights)
+        for entry_uid, kind, granted, flags in self.acls.get(_identity(found), []):
+            if flags & _ONLY_INHERIT or entry_uid != uid or not wanted & granted:
+                continue
+            if kind == "deny":
+                return False
+            wanted -= granted
+        bits = {"list": 0o004, "search": 0o001, "add_file": 0o002, "delete_child": 0o002}
+        return all(found.st_mode & bits[right] for right in wanted)
+
+
+@contextmanager
+def _on_macos(acls: _MacAcls) -> Iterator[None]:
+    """Give directories and files the download makes the ACL entries they inherit, and
+    read and change ACLs through *acls*, as on macOS."""
+    real_mkdir, real_create_file = _Dir._mkdir, _Dir.create_file
+
+    def mkdir(self: _Dir, name: str, mode: int) -> None:
+        real_mkdir(self, name, mode)
+        acls.inherit(os.stat(self.path), os.stat(self.path / name, follow_symlinks=False))
+
+    def create_file(self: _Dir, name: str) -> Any:
+        f = real_create_file(self, name)
+        acls.inherit(os.stat(self.path), os.fstat(f.fileno()))
+        return f
+
+    with (
+        patch.object(_Dir, "_mkdir", mkdir),
+        patch.object(_Dir, "create_file", create_file),
+        patch.object(_download, "_macos_libc", lambda: acls, create=True),
+    ):
+        yield
+
+
+# The current user as an SMB server knows them (smbfs maps their SID to the local user)
+# and Everyone (S-1-1-0) in the ACL entries a share shows, and the rights Windows calls
+# "Modify" (all but FILE_DELETE_CHILD) and "Full control".
+_SMB_US, _SMB_EVERYONE = -1, -2
+_MODIFY = frozenset({"list", "search", "add_file", "add_subdirectory", "delete", "read"})
+_FULL_CONTROL = _MODIFY | {"delete_child"}
+
+
+@contextmanager
+def _on_smb_share(acls: _MacAcls) -> Iterator[None]:
+    """Decide access to the directories that have an ACL in *acls* from it alone, as the
+    server behind a macOS smbfs mount does: only the entries that apply to a directory
+    grant rights on it (an inherit-only one grants none), and its mode grants none. Its
+    owner keeps the right to change its ACL. Directories without an ACL are not on it."""
+
+    def grants(found: os.stat_result, *rights: str) -> bool:
+        entries = acls.acls.get(_identity(found))
+        if entries is None:
+            return True
+        wanted = set(rights)
+        for uid, kind, granted, flags in entries:
+            if flags & _ONLY_INHERIT or uid not in (_SMB_US, _SMB_EVERYONE):
+                continue
+            if kind == "deny" and wanted & granted:
+                return False
+            wanted -= granted
+        return not wanted
+
+    def denied(path: object) -> PermissionError:
+        return PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+
+    real_listdir, real_create_file, real_rmdir = os.listdir, _Dir.create_file, _Dir._rmdir
+
+    def listdir(path: Any = None) -> list[str]:
+        if isinstance(path, int) and not grants(os.fstat(path), "list"):
+            raise denied(f"/dev/fd/{path}")
+        return real_listdir(path) if path is not None else real_listdir()
+
+    def create_file(self: _Dir, name: str) -> Any:
+        if not grants(os.stat(self.path), "add_file"):
+            raise denied(self.path / name)
+        return real_create_file(self, name)
+
+    def rmdir(self: _Dir, name: str) -> None:
+        found = self.lstat(name)
+        if found is not None and not (
+            grants(found, "delete") or grants(os.stat(self.path), "delete_child")
+        ):
+            raise denied(self.path / name)
+        real_rmdir(self, name)
+
+    with (
+        patch.object(os, "listdir", listdir),
+        patch.object(_Dir, "create_file", create_file),
+        patch.object(_Dir, "_rmdir", rmdir),
+    ):
+        yield
 
 
 class _Listed:
@@ -751,9 +973,12 @@ class TestExternalWeights:
         service_client, _, _ = _clients(_urls_response(urls), _urls_response(urls))
         real_move, real_flock = _Dir.move, fcntl.flock
         aside, go, held_off = threading.Event(), threading.Event(), threading.Event()
+        moved_early = threading.Event()
         errors: dict[str, BaseException] = {}
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if threading.current_thread().name == "second" and not go.is_set():
+                moved_early.set()
             real_move(self, name, dst, dst_name)
             if threading.current_thread().name == "first" and dst_name == "backup-0":
                 aside.set()
@@ -788,6 +1013,8 @@ class TestExternalWeights:
             # Released once the second has found the lock held, however long it takes
             # the second to get there.
             held_off.wait(10)
+            # A second that went ahead regardless would move a file within this time.
+            moved_early.wait(0.5)
             waited = second.is_alive()
             go.set()
             first.join(10)
@@ -796,6 +1023,7 @@ class TestExternalWeights:
         assert errors == {}
         assert waited
         assert held_off.is_set()
+        assert not moved_early.is_set()
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
             "a.json": b"new-a",
             "b.json": b"new-b",
@@ -2472,6 +2700,55 @@ class TestExternalWeights:
             f"kept in {staging} (manifest.json there lists them): a.json as backup-0" in warned[0]
         )
 
+    @pytest.mark.parametrize("interrupted_at", ["backup-1", "backup-0"])
+    def test_an_interrupt_while_the_move_is_undone_keeps_the_originals_left(
+        self, tmp_path: Path, file_ops_mode: bool, interrupted_at: str
+    ):
+        # After an error moving b.json in, an interrupt comes as the originals are moved
+        # back (b.json's first), where staging does not list them (an SMB server set to
+        # hide unwriteable files leaves out those the user cannot write, such as a
+        # teammate's): the cleanup still keeps those left there and the manifest that
+        # says what they are.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_listdir = _Dir.move, _Dir.listdir
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            if name == interrupted_at:
+                raise KeyboardInterrupt
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            names = real_listdir(self)
+            if not _is_staging_name(self.path.name):
+                return names
+            return [name for name in names if not name.startswith("backup-")]
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.glob(".*.download")
+        manifest = json.loads((staging / "manifest.json").read_text())
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert manifest["backup-0"] == "a.json"
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        if interrupted_at == "backup-1":
+            assert (staging / "backup-1").read_bytes() == b"old-b"
+            assert manifest["backup-1"] == "b.json"
+            assert not (tmp_path / "b.json").exists()
+        else:
+            assert (tmp_path / "b.json").read_bytes() == b"old-b"
+
     def test_a_directory_refused_where_its_directory_cannot_be_listed_is_taken_as_made(
         self, tmp_path: Path, file_ops_mode: bool
     ):
@@ -3605,7 +3882,7 @@ class TestExternalWeights:
                 return found
             fields = list(found)
             fields[4] = found.st_uid + 1  # st_uid
-            return os.stat_result(fields)
+            return _restat(fields, found)
 
         with _patched(service_client, {"https://storage/a": b"x"}) as urlopen:
             with patch.object(_download.os, "fstat", files_owned_by_someone_else):
@@ -3911,11 +4188,11 @@ class TestExternalWeights:
             if name == "backup-0" and found is not None and staging.endswith("-renumbered"):
                 values = list(found)
                 values[1] += 1000  # st_ino
-                return os.stat_result(values)
+                return _restat(values, found)
             if found is not None and found.st_ino == original and staging.endswith("-theirs"):
                 values = list(found)
                 values[4] += 1  # st_uid
-                return os.stat_result(values)
+                return _restat(values, found)
             return found
 
         bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
@@ -3931,6 +4208,47 @@ class TestExternalWeights:
         assert (tmp_path / "a.json").read_bytes() == b"old-a"
         assert (tmp_path / "b.json").read_bytes() == b"old-b"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
+
+    @pytest.mark.parametrize(
+        "error", [errno.EIO, errno.ENOENT], ids=["eio", "enoent-then-later-failure"]
+    )
+    @pytest.mark.parametrize("made", ["file", "dir"])
+    def test_a_move_aside_reported_failed_of_an_entry_made_since_the_lookup_is_undone(
+        self, tmp_path: Path, file_ops_mode: bool, error: int, made: str
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, a name in staging may not be this download's")
+        # Nothing is at the destination when it is looked up, but another process makes
+        # an entry there just before the rename that moves it aside (another download of
+        # the checkpoint, on another machine of a shared filesystem). A network
+        # filesystem does the rename but loses its reply (EIO), or retries it (ENOENT
+        # the second time). In private staging, the entry under the backup name is the
+        # one this download moved there.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            if dst_name == "backup-0":
+                if made == "dir":
+                    (self.path / name).mkdir()
+                    (self.path / name / "theirs").write_bytes(b"theirs")
+                else:
+                    (self.path / name).write_bytes(b"theirs")
+                real_move(self, name, dst, dst_name)
+                raise OSError(error, os.strerror(error))
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with _patched(service_client, bodies), patch.object(_Dir, "move", move):
+            with pytest.raises(WeightsDownloadError, match="were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        theirs = tmp_path / "a.json" / "theirs" if made == "dir" else tmp_path / "a.json"
+        assert theirs.read_bytes() == b"theirs"
+        assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
 
     @pytest.mark.parametrize(
         "planted", ["dir", "dir-private", "file", "file-after-check", "file-new"]
@@ -4136,6 +4454,1063 @@ class TestExternalWeights:
         assert (out / "a.json").read_bytes() == (b"old-a" if refused else b"new-a")
         assert [p.name for p in out.iterdir()] == ["a.json"]
 
+    @pytest.mark.parametrize(
+        ("mode", "staging_mode", "another_owner", "refused"),
+        [
+            (0o577, 0o777, True, True),
+            (0o177, 0o707, True, True),
+            (0o577, 0o770, True, True),
+            (0o477, 0o777, True, False),
+            (0o1700, 0o777, True, False),
+            (0o777, 0o777, True, False),
+            (0o577, 0o750, True, False),
+            (0o577, 0o777, False, False),
+        ],
+        ids=[
+            "writable-by-everyone-but-its-owner",
+            "searchable-by-its-owner-staging-writable-by-others",
+            "writable-by-everyone-but-its-owner-staging-by-its-group",
+            "its-owner-cannot-enter",
+            "private-and-sticky",
+            "writable-by-everyone",
+            "staging-private",
+            "staging-has-its-owner",
+        ],
+    )
+    def test_staging_others_can_change_is_used_only_where_the_output_dir_owner_can_replace_files(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        mode: int,
+        staging_mode: int,
+        another_owner: bool,
+        refused: bool,
+    ):
+        # The output dir has another owner than the staging directory, on a filesystem
+        # that keeps modes fixed: bindfs with --chmod-ignore shows each directory's own
+        # owner (the staging directory's is the user who made it), and its --perms can
+        # let the output dir's group and others write to it where its owner may not.
+        # That owner is judged by the output dir's owner bits, but by the staging
+        # directory's group or other bits, and is not held back by the sticky bit; the
+        # staging directory's own owner, the current user, does not count. The output
+        # dir's owner and mode are faked, so that the current user can write to it
+        # without being root.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        out_identity = _identity(out.stat())
+        real_fstat = os.fstat
+
+        def fstat(fd: int) -> os.stat_result:
+            found = real_fstat(fd)
+            if _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[0] = stat.S_IFMT(found.st_mode) | mode
+            values[4] = found.st_uid + int(another_owner)  # st_uid
+            return _restat(values, found)
+
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _shared_staging(out, 0o777, staging_mode=staging_mode),
+            patch.object(os, "fstat", fstat),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="keeps the modes it is given"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.json").read_bytes() == (b"old-a" if refused else b"new-a")
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+
+    def test_staging_is_taken_to_be_shared_where_its_acl_on_macos_lets_others_in(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        if sys.platform != "darwin":
+            assert _download._macos_libc() is None
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        staging.chmod(0o700)
+        acls = _MacAcls()
+        key = _identity(os.stat(staging))
+        add = frozenset({"add_file", "delete_child"})
+        with (
+            patch.object(_download, "_macos_libc", lambda: acls, create=True),
+            _Dir.open(staging) as directory,
+        ):
+            assert not _others_can_change(directory)  # No ACL.
+            acls.acls[key] = []
+            assert not _others_can_change(directory)
+            acls.acls[key] = [(_OTHER_UID, "allow", add, _FILE_INHERIT | _ONLY_INHERIT)]
+            assert not _others_can_change(directory)
+            acls.acls[key].append((_OTHER_UID, "allow", add, _INHERITED))
+            assert _others_can_change(directory)
+            assert acls.acls[key][-1] == (_OTHER_UID, "allow", add, _INHERITED)  # Only read.
+            # Where the ACL cannot be read, its entries are taken to apply.
+            del acls.acls[key]
+
+            def unreadable(fd: int, acl_type: int) -> None:
+                ctypes.set_errno(errno.EIO)
+
+            with patch.object(acls, "acl_get_fd_np", unreadable):
+                assert _others_can_change(directory)
+            # But not where the filesystem keeps none. The two are one number on Linux:
+            # macOS's tell them apart.
+            with patch.object(errno, "ENOTSUP", 45), patch.object(errno, "EOPNOTSUPP", 102):
+                for error in (errno.ENOTSUP, errno.EOPNOTSUPP):
+
+                    def keeps_none(fd: int, acl_type: int, error: int = error) -> None:
+                        ctypes.set_errno(error)
+
+                    with patch.object(acls, "acl_get_fd_np", keeps_none):
+                        assert not _others_can_change(directory)
+            # Or an entry's flags.
+            acls.acls[key] = [(_OTHER_UID, "allow", add, _FILE_INHERIT | _ONLY_INHERIT)]
+
+            def no_flagset(obj: Any, flagset_p: Any) -> int:
+                ctypes.set_errno(errno.EINVAL)
+                return -1
+
+            with patch.object(acls, "acl_get_flagset_np", no_flagset):
+                assert _others_can_change(directory)
+            # As they are where the C library lacks the functions.
+            with patch.object(_download, "_macos_libc", object, create=True):
+                assert _others_can_change(directory)
+        assert not acls.live
+
+    def test_an_acl_entry_staging_inherits_on_macos_does_not_let_others_change_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # On macOS, an ACL entry of the output dir that applies only to what is made in
+        # it (chmod +a "user:... allow list,search,add_file,delete_child,
+        # directory_inherit,only_inherit") applies to the staging directory whatever its
+        # mode, and lets that user replace a staged file, though they cannot change the
+        # output dir. Made inherit-only there too, the entries still give the files made
+        # in it those a file made in the output dir gets.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(0o755)
+        (out / "a.json").write_bytes(b"old-a")
+        acls = _MacAcls()
+        acls.acls[_identity(os.stat(out))] = [
+            (
+                _OTHER_UID,
+                "allow",
+                frozenset({"list", "search", "add_file", "delete_child"}),
+                _DIRECTORY_INHERIT | _ONLY_INHERIT,
+            ),
+            (_OTHER_UID + 1, "allow", frozenset({"read"}), _FILE_INHERIT | _DIRECTORY_INHERIT),
+        ]
+        assert acls.lets(out, _OTHER_UID, "list", "search")
+        assert not acls.lets(out, _OTHER_UID, "add_file")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_write_manifest = _download._write_manifest
+        could: list[bool] = []
+
+        def write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
+            # Once the files are staged, the other user replaces one if they can.
+            (path,) = out.glob(".*.download")
+            could.append(acls.lets(path, _OTHER_UID, "search", "add_file", "delete_child"))
+            if could[-1]:
+                (path / "file-0").unlink()
+                (path / "file-0").write_bytes(b"theirs")
+            real_write_manifest(staging, staged)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            _on_macos(acls),
+            patch.object(_download, "_write_manifest", write_manifest),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.json").read_bytes() == b"new-a"
+        assert could == [False]
+        assert acls.acls[_identity(os.stat(out / "a.json"))] == [
+            (_OTHER_UID + 1, "allow", frozenset({"read"}), _INHERITED)
+        ]
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        assert not acls.live
+
+    @pytest.mark.parametrize("kept", [False, True], ids=["refused", "not-kept"])
+    @pytest.mark.parametrize(
+        ("mode", "refused"),
+        [(0o755, True), (0o777, False), (0o700, False)],
+        ids=["searchable", "writable-by-everyone", "private"],
+    )
+    def test_staging_whose_acl_entries_cannot_be_made_inherit_only_is_taken_to_be_shared(
+        self, tmp_path: Path, file_ops_mode: bool, mode: int, refused: bool, kept: bool
+    ):
+        # Where the filesystem refuses the ACL it is given (EPERM), or reports it set but
+        # keeps its own, a user of any class may still be let in.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(mode)
+        (out / "a.json").write_bytes(b"old-a")
+        acls = _MacAcls(refuse=None if kept else errno.EPERM)
+        add = frozenset({"search", "add_file", "delete_child"})
+        acls.acls[_identity(os.stat(out))] = [
+            (_OTHER_UID, "allow", add, _DIRECTORY_INHERIT | _ONLY_INHERIT)
+        ]
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        not_kept = patch.object(acls, "acl_set_fd_np", lambda fd, acl, acl_type: 0)
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _on_macos(acls),
+            not_kept if kept else nullcontext(),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="entries of its ACL still apply"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.json").read_bytes() == (b"old-a" if refused else b"new-a")
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        assert not acls.live
+
+    def test_staging_whose_acl_entries_apply_is_refused_where_files_go_into_a_private_dir(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Where the ACL entries the staging directory inherits cannot be made inherit-only,
+        # a user they let in can search it whatever its mode, and so read what is moved
+        # through it from a subdirectory they cannot enter, though they may change the
+        # output dir itself.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(0o777)
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old-a")
+        (out / "sub").chmod(0o700)
+        acls = _MacAcls(refuse=errno.EPERM)
+        acls.acls[_identity(os.stat(out))] = [
+            (_OTHER_UID, "allow", frozenset({"list", "search"}), _DIRECTORY_INHERIT)
+        ]
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _on_macos(acls),
+        ):
+            with pytest.raises(WeightsDownloadError, match="could read the files"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+            urlopen.assert_not_called()
+
+        assert (out / "sub" / "a.json").read_bytes() == b"old-a"
+        assert [p.name for p in out.iterdir()] == ["sub"]
+        assert not acls.live
+
+    def test_staging_changed_before_its_acl_entries_are_made_inherit_only_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Until then, a user an inherited entry lets in can add entries to the staging
+        # directory, which would be taken for the download's own.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(0o755)
+        (out / "a.json").write_bytes(b"old-a")
+        acls = _MacAcls()
+        add = frozenset({"search", "add_file", "delete_child"})
+        acls.acls[_identity(os.stat(out))] = [
+            (_OTHER_UID, "allow", add, _DIRECTORY_INHERIT | _ONLY_INHERIT)
+        ]
+
+        def add_entry() -> None:
+            (path,) = out.glob(".*.download")
+            assert acls.lets(path, _OTHER_UID, "search", "add_file")
+            (path / "backup-0").write_bytes(b"theirs")
+
+        acls.on_read = add_entry
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _on_macos(acls),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Others added entries"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+            urlopen.assert_not_called()
+
+        assert (out / "a.json").read_bytes() == b"old-a"
+        # Left as it is, and private.
+        (path,) = out.glob(".*.download")
+        assert [p.name for p in path.iterdir()] == ["backup-0"]
+        assert not acls.lets(path, _OTHER_UID, "search")
+        assert not acls.live
+
+    @pytest.mark.parametrize(
+        ("mode", "refused"),
+        [(0o700, False), (0o755, True), (0o1700, False), (0o1770, True)],
+        ids=["private", "searchable", "sticky-private", "sticky-open-to-its-group"],
+    )
+    @pytest.mark.parametrize(
+        ("uid", "rights"),
+        [(_SMB_US, _MODIFY), (_SMB_EVERYONE, _FULL_CONTROL)],
+        ids=["user-modify", "everyone-full-control"],
+    )
+    def test_staging_on_an_smb_share_keeps_the_acl_entries_that_let_the_user_in(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        uid: int,
+        rights: frozenset[str],
+        mode: int,
+        refused: bool,
+    ):
+        # The server behind an SMB share decides access by the ACL that smbfs shows and
+        # sends back whole when it is changed: the entries the staging directory inherits
+        # can be all that lets the current user in. They are left as they are, and the
+        # staging directory is judged as shared (by the output dir's mode, here).
+        # A sticky one is accepted only where no one but its owner may enter it.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(mode)
+        (out / "a.json").write_bytes(b"old-a")
+        acls = _MacAcls()
+        entry = (uid, "allow", rights, _FILE_INHERIT | _DIRECTORY_INHERIT | _INHERITED)
+        acls.acls[_identity(os.stat(out))] = [entry]
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            _on_macos(acls),
+            _on_smb_share(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: True),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="keeps the modes and ACLs"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "a.json").read_bytes() == (b"old-a" if refused else b"new-a")
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        assert not acls.live
+
+    @pytest.mark.parametrize(
+        ("filesystem", "refused"),
+        [("smbfs", False), ("nfs", True), ("local", False)],
+        ids=["smb", "nfs", "local"],
+    )
+    def test_the_output_dir_owner_is_not_judged_by_the_owners_an_smb_share_shows(
+        self, tmp_path: Path, file_ops_mode: bool, filesystem: str, refused: bool
+    ):
+        # A Mac bound to the domain shows every directory of a share with the mount's
+        # dir_mode (0700), each owner from its owner SID, and the share's DACL as the
+        # ACL. A teammate made the output dir, the current user "sub"; the ACL lets
+        # everyone in, and the staging directory inherits it. Who may enter "sub" is
+        # decided by that ACL, not by the 0700 shown: the output dir's owner does not
+        # count as one more user who can reach staging. Where the modes shown are the
+        # server's (NFSv4 mounted with -o acl) and "sub" was made private (the entry it
+        # inherited removed), the output dir's owner may enter the output dir by its
+        # owner bits, and staging by the entry staging inherits, but not "sub", and is
+        # counted. Where this machine decides (the entries are made inherit-only),
+        # staging is private.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        out.chmod(0o700)
+        (out / "sub").chmod(0o700)
+        acls = _MacAcls()
+        flags = _FILE_INHERIT | _DIRECTORY_INHERIT
+        acls.acls[_identity(os.stat(out))] = [(_SMB_EVERYONE, "allow", _MODIFY, flags)]
+        if filesystem != "nfs":
+            acls.acls[_identity(os.stat(out / "sub"))] = [
+                (_SMB_EVERYONE, "allow", _MODIFY, flags | _INHERITED)
+            ]
+        out_identity = _identity(out.stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def faked(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[4] = found.st_uid + 1  # st_uid
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return faked(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return faked(real_lstat(self, name))
+
+        server_decides = filesystem != "local"
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _on_macos(acls),
+            _on_smb_share(acls) if filesystem == "smbfs" else nullcontext(),
+            patch.object(_download, "_server_decides_access", lambda fd: server_decides),
+            patch.object(_download, "_owners_made_up", lambda fd: filesystem == "smbfs"),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="could read the files"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "sub" / "a.json").read_bytes() == (b"old" if refused else b"new")
+        assert [p.name for p in out.iterdir()] == ["sub"]
+        assert not acls.live
+
+    @pytest.mark.parametrize("server_decides", [False, True], ids=["local", "network"])
+    def test_the_output_dir_owner_is_judged_where_acl_entries_staging_inherits_stay(
+        self, tmp_path: Path, file_ops_mode: bool, server_decides: bool
+    ):
+        # Where this machine decides access but cannot make the entries the staging
+        # directory inherits inherit-only (the filesystem refuses the ACL it is given),
+        # the owners and modes are as real as on any local disk: the output dir's owner,
+        # who may enter it (0700) but not "sub" (0700), is counted among those an entry
+        # lets into staging. On an SMB share they are not (see above).
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        out.chmod(0o700)
+        (out / "sub").chmod(0o700)
+        acls = _MacAcls(refuse=errno.EPERM)
+        acls.acls[_identity(os.stat(out))] = [
+            (_OTHER_UID, "allow", frozenset({"list", "search"}), _DIRECTORY_INHERIT)
+        ]
+        out_identity = _identity(out.stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def faked(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[4] = found.st_uid + 1  # st_uid
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return faked(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return faked(real_lstat(self, name))
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: server_decides),
+            patch.object(_download, "_owners_made_up", lambda fd: server_decides),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            if not server_decides:
+                with pytest.raises(WeightsDownloadError, match="could read the files"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "sub" / "a.json").read_bytes() == (b"new" if server_decides else b"old")
+        assert [p.name for p in out.iterdir()] == ["sub"]
+        assert not acls.live
+
+    def test_the_output_dirs_own_acl_is_not_counted(self, tmp_path: Path, file_ops_mode: bool):
+        # An NFSv4 mount with ACLs shows the entries the server derives from each mode
+        # (OWNER@, EVERYONE@) as an ACL of every directory, which apply to it: the
+        # staging directory is judged as shared, but the output dir, 0700 like "sub",
+        # lets no one else in, and a private download into it is accepted.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        out.chmod(0o700)
+        (out / "sub").chmod(0o700)
+
+        def derived(found: os.stat_result) -> list[tuple[int, str, frozenset[str], int]]:
+            return [
+                (found.st_uid, "allow", frozenset({"list", "search", "add_file"}), 0),
+                (_SMB_EVERYONE, "allow", frozenset(), 0),
+            ]
+
+        class Acls(_MacAcls):
+            def inherit(self, parent: os.stat_result, made: os.stat_result) -> None:
+                super().inherit(parent, made)
+                self.acls.setdefault(_identity(made), derived(made))
+
+        acls = Acls()
+        for path in (out, out / "sub"):
+            acls.acls[_identity(path.stat())] = derived(path.stat())
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: True),
+            patch.object(_download, "_owners_made_up", lambda fd: False),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "sub" / "a.json").read_bytes() == b"new"
+        assert not acls.live
+
+    def test_a_user_the_output_dirs_acl_lets_search_can_change_what_staging_lets_them(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As documented: the output dir's own ACL entries are not looked at. On an SMB
+        # share (shown 0700), one gives another user "list and search, this folder only",
+        # and one "Modify, subfolders only", which the staging directory inherits: they
+        # can search the output dir but not replace its files, and change the staged
+        # files, whose content the download then moves into the output dir.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(0o700)
+        (out / "a.json").write_bytes(b"old-a")
+        acls = _MacAcls()
+        acls.acls[_identity(out.stat())] = [
+            (_OTHER_UID, "allow", frozenset({"list", "search"}), 0),
+            (_OTHER_UID, "allow", _FULL_CONTROL, _DIRECTORY_INHERIT | _ONLY_INHERIT),
+        ]
+        assert acls.lets(out, _OTHER_UID, "search")
+        assert not acls.lets(out, _OTHER_UID, "add_file")
+        assert not acls.lets(out, _OTHER_UID, "delete_child")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_write_manifest = _download._write_manifest
+        could: list[bool] = []
+
+        def write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
+            (path,) = out.glob(".*.download")
+            could.append(acls.lets(path, _OTHER_UID, "search", "add_file", "delete_child"))
+            (path / "file-0").unlink()
+            (path / "file-0").write_bytes(b"theirs")
+            real_write_manifest(staging, staged)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: True),
+            patch.object(_download, "_write_manifest", write_manifest),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert could == [True]
+        assert (out / "a.json").read_bytes() == b"theirs"
+        assert not acls.live
+
+    @pytest.mark.parametrize(("filesystem", "refused"), [("smbfs", False), ("nfs", True)])
+    def test_the_owner_an_smb_share_shows_for_the_output_dir_is_not_counted(
+        self, tmp_path: Path, file_ops_mode: bool, filesystem: str, refused: bool
+    ):
+        # As documented: a teammate owns the output dir (0700, shown as the server keeps
+        # it) and is let list and search the staging directory by an entry it inherits;
+        # the current user keeps "sub" private. Through staging, the teammate could read
+        # the original moved aside from "sub". On nfs that is refused; on an SMB share,
+        # whose owners the Mac can make up, the output dir's owner is not counted.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        out.chmod(0o700)
+        (out / "sub").chmod(0o700)
+        acls = _MacAcls()
+        acls.acls[_identity(out.stat())] = [
+            (_OTHER_UID, "allow", frozenset({"list", "search", "read"}), _DIRECTORY_INHERIT)
+        ]
+        out_identity = _identity(out.stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def owned(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[4] = _OTHER_UID  # st_uid
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return owned(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return owned(real_lstat(self, name))
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: True),
+            patch.object(_download, "_owners_made_up", lambda fd: filesystem == "smbfs"),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="could read the files"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "sub" / "a.json").read_bytes() == (b"old" if refused else b"new")
+        assert not acls.lets(out / "sub", _OTHER_UID, "search")
+        assert not acls.live
+
+    def test_the_output_dir_owner_counts_where_this_machine_decides_by_kept_acl_entries(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # On a local filesystem that does not store a changed ACL, the entry the staging
+        # directory inherits from the output dir (0700) stays in effect. The output dir
+        # is a teammate's, whom the entry names: they can search it and, through the
+        # entry, staging, and so could read the original moved aside from "sub" (0700),
+        # which they cannot enter. The owners and modes shown are this machine's, which
+        # decides access: the download is refused before anything is fetched.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        out.chmod(0o700)
+        (out / "sub").chmod(0o700)
+        acls = _MacAcls(refuse=errno.EPERM)
+        flags = _FILE_INHERIT | _DIRECTORY_INHERIT
+        acls.acls[_identity(os.stat(out))] = [(_OTHER_UID, "allow", _MODIFY, flags)]
+        out_identity = _identity(out.stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def faked(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[4] = _OTHER_UID  # st_uid
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return faked(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return faked(real_lstat(self, name))
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: False),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="could read the files"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert (out / "sub" / "a.json").read_bytes() == b"old"
+        assert [p.name for p in out.iterdir()] == ["sub"]
+        assert not acls.live
+
+    def test_the_output_dir_owner_counts_where_a_server_decides_but_shows_no_acl(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As test_staging_others_can_change_is_used_only_where_the_output_dir_owner_can_
+        # enter[another-owner], on a filesystem where a server decides access (an NFS
+        # mount on macOS) and the staging directory has no ACL: the owners and modes
+        # shown are the ones the server decides by, and the output dir's owner, who can
+        # search it and staging, could read the original moved aside from "sub", which
+        # they are not known to be able to enter. The download is refused.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        _give_group(out / "sub", os.getegid())
+        (out / "sub").chmod(0o770)
+        out_identity = _identity(out.stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def faked(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) != out_identity:
+                return found
+            values = list(found)
+            values[4] = found.st_uid + 1  # st_uid
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return faked(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return faked(real_lstat(self, name))
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _shared_staging(out, 0o770, staging_mode=0o777),
+            patch.object(_download, "_server_decides_access", lambda fd: True),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="could read the files"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert (out / "sub" / "a.json").read_bytes() == b"old"
+        assert [p.name for p in out.iterdir()] == ["sub"]
+
+    @pytest.mark.parametrize("server_decides", [True, False], ids=["network", "local"])
+    def test_acl_entries_staging_inherits_are_made_inherit_only_where_this_machine_decides(
+        self, tmp_path: Path, file_ops_mode: bool, server_decides: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        out.chmod(0o700)
+        acls = _MacAcls()
+        entry = (_OTHER_UID, "allow", _FULL_CONTROL, _FILE_INHERIT | _DIRECTORY_INHERIT)
+        acls.acls[_identity(os.stat(out))] = [entry]
+        with (
+            _on_macos(acls),
+            patch.object(_download, "_server_decides_access", lambda fd: server_decides),
+            _Dir.open(out) as root,
+            root.new_staging_subdir() as staging,
+        ):
+            (inherited,) = acls.acls[_identity(os.stat(staging.path))]
+            assert bool(inherited[3] & _ONLY_INHERIT) is not server_decides
+            assert _download._others_can_change(staging) is server_decides
+        assert not acls.live
+
+    @pytest.mark.parametrize(
+        ("platform", "symbol", "result", "flags", "decides"),
+        [
+            ("darwin", "fstatfs$INODE64", 0, 0x1000, False),
+            ("darwin", "fstatfs", 0, 0x1000, False),
+            ("darwin", "both", 0, 0x1000, False),
+            ("darwin", "fstatfs$INODE64", 0, 0x1000 ^ 0xFFFFFFFF, True),
+            ("darwin", "fstatfs$INODE64", -1, 0x1000, True),
+            ("darwin", None, 0, 0x1000, True),
+            ("linux", "fstatfs", 0, 0, False),
+        ],
+        ids=[
+            "local",
+            "local-arm64",
+            "local-x86_64",
+            "network",
+            "failed",
+            "no-fstatfs",
+            "not-macos",
+        ],
+    )
+    def test_whether_a_server_decides_access_is_told_by_statfs_on_macos(
+        self,
+        file_ops_mode: bool,
+        platform: str,
+        symbol: str | None,
+        result: int,
+        flags: int,
+        decides: bool,
+    ):
+        # A filesystem not stored on this machine (MNT_LOCAL clear), and any that cannot
+        # be told. On x86_64 (both symbols), fstatfs fills a struct statfs with 32-bit
+        # inode numbers, where f_fsid, not f_flags, is at offset 64.
+        def fstatfs(fd: int, found: Any) -> int:
+            assert fd == 7
+            found._obj.f_flags = flags
+            return result
+
+        def fstatfs_32_bit_inodes(fd: int, found: Any) -> int:
+            assert fd == 7
+            found._obj.f_flags = 0
+            return result
+
+        class Libc:
+            def __getitem__(self, name: str) -> Any:
+                if symbol == "both" and name == "fstatfs":
+                    return fstatfs_32_bit_inodes
+                if name != symbol and not (symbol == "both" and name == "fstatfs$INODE64"):
+                    raise AttributeError(name)
+                return fstatfs
+
+            def __getattr__(self, name: str) -> Any:
+                return self[name]
+
+        with (
+            patch.object(_download.sys, "platform", platform),
+            patch.object(_download.ctypes, "CDLL", lambda name, use_errno: Libc()),
+        ):
+            assert _download._server_decides_access(7) is decides
+        # As sys/mount.h lays it out.
+        assert ctypes.sizeof(_download._MacStatFs) == 2168
+        assert _download._MacStatFs.f_flags.offset == 64
+
+    @pytest.mark.parametrize(
+        ("platform", "result", "name", "made_up"),
+        [
+            ("darwin", 0, b"smbfs", True),
+            ("darwin", 0, b"nfs", False),
+            ("darwin", 0, b"afpfs", False),
+            ("darwin", 0, b"apfs", False),
+            ("darwin", -1, b"nfs", True),
+            ("linux", 0, b"smbfs", False),
+        ],
+        ids=["smbfs", "nfs", "afpfs", "apfs", "failed", "not-macos"],
+    )
+    def test_whether_owners_shown_are_made_up_is_told_by_the_filesystem_type_on_macos(
+        self, file_ops_mode: bool, platform: str, result: int, name: bytes, made_up: bool
+    ):
+        # smbfs gives every directory the mount's dir_mode unless the server sends modes;
+        # nfs and afpfs show the modes the server keeps (f_fstypename, the first 16 bytes
+        # of f_names).
+        def fstatfs(fd: int, found: Any) -> int:
+            assert fd == 7
+            found._obj.f_names = name
+            return result
+
+        class Libc:
+            def __getitem__(self, symbol: str) -> Any:
+                return fstatfs
+
+        with (
+            patch.object(_download.sys, "platform", platform),
+            patch.object(_download.ctypes, "CDLL", lambda name, use_errno: Libc()),
+        ):
+            assert _download._owners_made_up(7) is made_up
+
+    @pytest.mark.parametrize(
+        ("mode", "staging_mode", "dirs", "name", "refused"),
+        [
+            (0o770, 0o770, [("sub", 0o700, False)], "sub/a.json", True),
+            (0o770, 0o770, [("sub", 0o700, False)], "sub/new.json", True),
+            (
+                0o770,
+                0o770,
+                [("sub", 0o700, False), ("sub/in", 0o770, False)],
+                "sub/in/a.json",
+                True,
+            ),
+            (0o770, 0o770, [("sub", 0o770, True)], "sub/a.json", True),
+            (0o777, 0o777, [("sub", 0o770, False)], "sub/a.json", True),
+            (0o770, 0o770, [("sub", 0o710, False)], "sub/a.json", False),
+            (0o770, 0o770, [("sub", 0o771, True)], "sub/a.json", False),
+            (0o770, 0o777, [("sub", 0o770, False)], "sub/a.json", False),
+            (0o777, 0o770, [("sub", 0o770, False)], "sub/a.json", False),
+            (0o700, 0o770, [("sub", 0o700, False)], "sub/a.json", False),
+            (0o700, 0o770, [("sub", 0o700, True)], "sub/a.json", False),
+            (0o770, 0o770, [], "sub/new.json", False),
+        ],
+        ids=[
+            "private",
+            "private-without-original",
+            "private-on-the-way",
+            "another-group",
+            "others-can-search-staging",
+            "searchable-by-its-group",
+            "another-group-searchable-by-others",
+            "others-cannot-search-output-dir",
+            "others-cannot-search-staging",
+            "private-output-dir",
+            "private-output-dir-another-group",
+            "made-by-the-download",
+        ],
+    )
+    def test_staging_others_can_change_is_used_only_where_they_can_enter_where_files_go(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        mode: int,
+        staging_mode: int,
+        dirs: list[tuple[str, int, bool]],
+        name: str,
+        refused: bool,
+    ):
+        # Whoever can search the staging directory can read what is moved through it:
+        # the originals moved aside from a directory they cannot enter (a private
+        # subdirectory of a team's output dir, behind bindfs --create-with-perms=g+rwX
+        # --chmod-ignore), and the files downloaded for it. A user in one group of two
+        # directories with different groups can be in either class of the other.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        for rel, _, _ in dirs:
+            (out / rel).mkdir()
+        original = out / name
+        if name.endswith("a.json"):
+            original.write_bytes(b"old")
+        for rel, dir_mode, another_group in reversed(dirs):
+            # The output dir's group (see _shared_staging), not the one BSD semantics give.
+            _give_group(out / rel, _not_our_group() if another_group else os.getegid())
+            (out / rel).chmod(dir_mode)
+        service_client, _, _ = _clients(_urls_response({name: "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _shared_staging(out, mode, staging_mode=staging_mode),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="could read the files") as raised:
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                # Before anything is downloaded, or moved aside.
+                urlopen.assert_not_called()
+                assert f"{(out / 'sub').resolve()} (" in str(raised.value)
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        if refused:
+            assert not original.exists() or original.read_bytes() == b"old"
+        else:
+            assert original.read_bytes() == b"new"
+        assert [p.name for p in out.iterdir()] == ["sub"]
+
+    @pytest.mark.parametrize(
+        ("out_owner", "out_mode", "sub_owner", "sub_mode", "staging_mode", "refused"),
+        [
+            ("another", 0o770, "ours", 0o770, 0o777, True),
+            ("another", 0o700, "ours", 0o705, 0o777, True),
+            ("ours", 0o770, "ours", 0o770, 0o777, False),
+            ("another", 0o770, "the output dir's", 0o770, 0o777, False),
+            ("another", 0o670, "ours", 0o770, 0o777, False),
+            ("ours", 0o770, "another", 0o770, 0o777, False),
+            ("another", 0o770, "ours", 0o770, 0o770, False),
+        ],
+        ids=[
+            "another-owner",
+            "only-the-owner-maybe-in-the-group-of-a-subdirectory-open-to-others",
+            "own",
+            "owner-of-subdirectory",
+            "owner-cannot-search-it",
+            "subdirectory-of-another-owner",
+            "staging-searchable-by-the-group",
+        ],
+    )
+    @pytest.mark.parametrize("server_decides", [False, True], ids=["local", "network"])
+    def test_staging_others_can_change_is_used_only_where_the_output_dir_owner_can_enter(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        server_decides: bool,
+        out_owner: str,
+        out_mode: int,
+        sub_owner: str,
+        sub_mode: int,
+        staging_mode: int,
+        refused: bool,
+    ):
+        # The output dir (the current user's group) can have another owner, faked as in
+        # test_staging_others_can_change_is_used_only_where_the_output_dir_owner_can_
+        # replace_files, who can search it by its owner bits, and the staging directory
+        # (0777) by its bits for others. Not known to be in the group of "sub" (0770),
+        # they may not enter it, but could read its originals once moved aside; unless
+        # they own it too. The current user, who owns staging, does not count. Where
+        # staging (0770) lets only the group of "sub" search it, they reach it only if
+        # they are in that group, and then they can enter "sub" anyway. Where only its
+        # owner can search the output dir (0700), and "sub" (0705) lets others in, they
+        # may still be in the group of "sub", which it keeps out.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        _give_group(out / "sub", os.getegid())
+        (out / "sub").chmod(sub_mode)
+        out_identity, sub_identity = _identity(out.stat()), _identity((out / "sub").stat())
+        real_fstat, real_lstat = os.fstat, _Dir.lstat
+
+        def faked(found: os.stat_result | None) -> os.stat_result | None:
+            if found is None or _identity(found) not in (out_identity, sub_identity):
+                return found
+            values = list(found)
+            if _identity(found) == out_identity:
+                values[0] = stat.S_IFMT(found.st_mode) | out_mode
+                values[4] = found.st_uid + int(out_owner == "another")  # st_uid
+            elif sub_owner != "ours":
+                values[4] = found.st_uid + (1 if sub_owner == "the output dir's" else 2)
+            return _restat(values, found)
+
+        def fstat(fd: int) -> os.stat_result | None:
+            return faked(real_fstat(fd))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            return faked(real_lstat(self, name))
+
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _shared_staging(out, 0o770, staging_mode=staging_mode),
+            # Also where a server decides access and the owners shown can be made up
+            # (smbfs), but no ACL entry applies to staging (fixed modes): its owner is
+            # judged all the same.
+            patch.object(_download, "_server_decides_access", lambda fd: server_decides),
+            patch.object(_download, "_owners_made_up", lambda fd: server_decides),
+            patch.object(os, "fstat", fstat),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            if refused:
+                with pytest.raises(WeightsDownloadError, match="could read the files"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+                urlopen.assert_not_called()
+            else:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert (out / "sub" / "a.json").read_bytes() == (b"old" if refused else b"new")
+        assert [p.name for p in out.iterdir()] == ["sub"]
+
+    def test_a_directory_put_in_place_of_one_files_go_into_is_not_judged_for_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Someone who can write to the output dir, and so to the staging directory, puts
+        # a directory open to them in place of the private one a file goes into, once
+        # staging is made: it is not judged for the private one, and the download is
+        # refused, before anything is fetched, as the private one was replaced.
+        if not file_ops_mode:
+            pytest.skip("with paths, the mode is not checked")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "sub").mkdir()
+        (out / "sub" / "a.json").write_bytes(b"old")
+        _give_group(out / "sub", os.getegid())
+        (out / "sub").chmod(0o700)
+        service_client, _, _ = _clients(_urls_response({"sub/a.json": "https://storage/a"}))
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}) as urlopen,
+            _shared_staging(out),
+        ):
+            real_mkdir = _Dir._mkdir
+
+            def mkdir_then_swap(self: _Dir, name: str, mode: int) -> None:
+                real_mkdir(self, name, mode)
+                if name.endswith(".download"):
+                    (out / "sub").rename(out / "mine")
+                    (out / "sub").mkdir()
+                    (out / "sub").chmod(0o770)
+
+            with (
+                patch.object(_Dir, "_mkdir", mkdir_then_swap),
+                pytest.raises(WeightsDownloadError, match="renamed or replaced"),
+            ):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        urlopen.assert_not_called()
+        assert (out / "mine" / "a.json").read_bytes() == b"old"
+        assert sorted(p.name for p in out.iterdir()) == ["mine", "sub"]
+
     def test_a_staged_file_given_a_new_number_is_moved_into_place_with_descriptors(
         self, tmp_path: Path, file_ops_mode: bool
     ):
@@ -4151,7 +5526,7 @@ class TestExternalWeights:
             if name == "file-0" and found is not None:
                 values = list(found)
                 values[1] += 1000  # st_ino
-                return os.stat_result(values)
+                return _restat(values, found)
             return found
 
         with (
@@ -4195,7 +5570,7 @@ class TestExternalWeights:
             if found is not None and found.st_ino in downloaded:
                 values = list(found)
                 values[1] += 1000  # st_ino, wherever the file is now.
-                return os.stat_result(values)
+                return _restat(values, found)
             return found
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
@@ -4260,15 +5635,35 @@ class TestExternalWeights:
         assert (tmp_path / "b.json").read_bytes() == b"old-b"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
 
-    @pytest.mark.parametrize("listed", ["as named", "in upper case"])
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            "as named",
+            "in upper case",
+            "in upper case, same time",
+            "not at all",
+            "not at all, same time",
+            "not at all, same time and size",
+        ],
+    )
     def test_a_move_back_that_failed_is_not_called_restored(
         self, tmp_path: Path, file_ops_mode: bool, listed: str
     ):
         # The rename that moves the original back fails without taking effect: staging,
         # listed afresh, still holds the original, even where it lists it in upper case
-        # (an SMB server set not to keep the case of names). It is kept there, and the
-        # error says so.
+        # (an SMB server set not to keep the case of names), or does not list it at all
+        # (an SMB server set to hide unwriteable files leaves out one the user cannot
+        # write, such as a teammate's), also where the new file there has the original's
+        # modification time (a 2 s FAT clock, or one that ticks once a jiffy) and size.
+        # It is kept there, with the manifest that says what it is, and the error says
+        # so.
+        same_time = "same time" in listed
+        new_a = b"new-a, longer" if listed == "not at all, same time" else b"new-a"
         (tmp_path / "a.json").write_bytes(b"old-a")
+        if not same_time:
+            # Dated well before the new file: written within one tick of a coarse clock
+            # (the kernel's before Linux 6.13), the two could get the same time.
+            os.utime(tmp_path / "a.json", ns=(10**18, 10**18))
         (tmp_path / "b.json").write_bytes(b"old-b")
         urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
@@ -4278,14 +5673,21 @@ class TestExternalWeights:
             if name in ("file-1", "backup-0"):
                 raise OSError(errno.EIO, os.strerror(errno.EIO))
             real_move(self, name, dst, dst_name)
+            if dst_name == "backup-0" and same_time:
+                # As if written within one tick of the original, before the staged copy
+                # is looked up to be moved in.
+                old = os.lstat(dst.path / "backup-0").st_mtime_ns
+                os.utime(dst.path / "file-0", ns=(old, old))
 
         def listdir(self: _Dir) -> list[str]:
             found = real_listdir(self)
-            if listed == "in upper case" and _is_staging_name(self.path.name):
+            if listed.startswith("in upper case") and _is_staging_name(self.path.name):
                 return [entry.upper() for entry in found]
+            if listed.startswith("not at all") and _is_staging_name(self.path.name):
+                return [entry for entry in found if not entry.startswith("backup-")]
             return found
 
-        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        bodies = {"https://storage/a": new_a, "https://storage/b": b"new-b"}
         with (
             _patched(service_client, bodies),
             patch.object(_Dir, "move", move),
@@ -4298,8 +5700,947 @@ class TestExternalWeights:
         assert "a.json as backup-0" in str(raised.value)
         (staging,) = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
         assert (staging / "backup-0").read_bytes() == b"old-a"
-        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "a.json"
+        assert (tmp_path / "a.json").read_bytes() == new_a
         assert (tmp_path / "b.json").read_bytes() == b"old-b"
+
+    def test_a_move_back_that_failed_where_the_new_file_was_renumbered_is_not_called_restored(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As test_a_move_back_that_failed_is_not_called_restored[not at all, same time and
+        # size], where the new file was given a new number as it moved in (as sshfs, or
+        # FAT on Windows, can): what is there after the failed move back is still the
+        # entry found there before it, though not by the staged file's number.
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed move back is taken at its word")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
+        moved_in: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name in ("file-1", "backup-0"):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+            if dst_name == "backup-0":
+                old = os.lstat(dst.path / "backup-0").st_mtime_ns
+                os.utime(dst.path / "file-0", ns=(old, old))
+            if name == "file-0":
+                moved_in.append(dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "a.json" and moved_in and found is not None:
+                values = list(found)
+                values[1] = found.st_ino + 2**40  # st_ino, renumbered as it moved in
+                return _restat(values, found)
+            return found
+
+        def listdir(self: _Dir) -> list[str]:
+            found = real_listdir(self)
+            if _is_staging_name(self.path.name):
+                return [entry for entry in found if not entry.startswith("backup-")]
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(WeightsDownloadError, match="not entirely undone"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert moved_in == ["a.json"]
+        (staging,) = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+
+    @pytest.mark.parametrize("original", ["older", "as old, longer", "as old, a link"])
+    def test_a_move_back_that_took_effect_where_the_name_keeps_its_number_is_restored(
+        self, tmp_path: Path, file_ops_mode: bool, original: str
+    ):
+        # The rename that moves the original back takes effect though it reports a
+        # failure, and the destination keeps the number the new file had there (sshfs
+        # keeps the number it gave a name when a rename it saw fail took effect). It
+        # has the original's type, size and time, and the new file found there before
+        # did not: the original is in place. Where the original is as old as the new
+        # file, its size or type tells them apart.
+        if not file_ops_mode:
+            pytest.skip("with paths, a failed move back is taken at its word")
+        same_time = original.startswith("as old")
+        if original == "as old, a link":
+            (tmp_path / "a.json").symlink_to("old-a")  # As long as the new file.
+        else:
+            (tmp_path / "a.json").write_bytes(b"old-a, longer" if same_time else b"old-a")
+        if not same_time:
+            os.utime(tmp_path / "a.json", ns=(10**18, 10**18))
+        (tmp_path / "b.json").write_bytes(b"old-b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        new: list[os.stat_result] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            if name == "backup-0":
+                found = real_lstat(dst, dst_name)
+                assert found is not None
+                new.append(found)
+                real_move(self, name, dst, dst_name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+            if dst_name == "backup-0" and same_time:
+                # Before the staged copy is looked up to be moved in.
+                aside = os.lstat(dst.path / "backup-0").st_mtime_ns
+                os.utime(dst.path / "file-0", ns=(aside, aside))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "a.json" and new and found is not None:
+                return _resembling(found, new[0])
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Files already there were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+        assert len(new) == 1
+        if original == "as old, a link":
+            assert os.readlink(tmp_path / "a.json") == "old-a"
+        else:
+            restored = b"old-a, longer" if same_time else b"old-a"
+            assert (tmp_path / "a.json").read_bytes() == restored
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "b.json"]
+
+    def test_a_new_file_removed_by_another_process_is_not_named_as_changed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Another process removes the new a.json before a later move fails: nothing is
+        # left there to undo or to name.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                (tmp_path / "a.json").unlink()
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with _patched(service_client, bodies), patch.object(_Dir, "move", move):
+            with pytest.raises(WeightsDownloadError, match="Files already there were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("lookup_fails", [False, True], ids=["looked-up", "lookup-failed"])
+    def test_a_move_back_that_took_effect_though_it_failed_is_not_said_to_be_lost(
+        self, tmp_path: Path, file_ops_mode: bool, lookup_fails: bool
+    ):
+        # The rename that moves the original back takes effect, but reports a failure (a
+        # lost reply), and the lookup of its destination that tells so with descriptors
+        # can fail too. With paths, or then, whether it took effect is not known, and the
+        # error does not say that another process removed it from staging.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+            if name == "backup-0":
+                events.append("moved back")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if lookup_fails and name == "a.json" and events == ["moved back"]:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        told = file_ops_mode and not lookup_fails
+        assert events == ["moved back"] + ["lookup failed"] * (lookup_fails and file_ops_mode)
+        assert "removed from it by another process" not in str(raised.value)
+        assert ("were restored" in str(raised.value)) is told
+        assert ("the originals of a.json are not in" in str(raised.value)) is not told
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
+    @pytest.mark.parametrize("error", [errno.EIO, errno.ENOENT], ids=["EIO", "ENOENT"])
+    def test_a_move_aside_that_took_effect_though_it_failed_is_undone(
+        self, tmp_path: Path, file_ops_mode: bool, error: int
+    ):
+        # The rename that moves the original aside takes effect, but reports a failure (a
+        # lost reply; a retried rename reports ENOENT), and with descriptors the lookup
+        # in staging that tells so fails too. The name no longer finds the original, so
+        # the rollback looks for it in staging, and puts it back. After ENOENT, the
+        # download goes on (another download may have moved the original), until a
+        # later move fails.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                events.append("failed")
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+            events.append(f"{name} to {dst_name}")
+            if dst_name == "backup-0":
+                raise OSError(error, os.strerror(error))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and events == ["a.json to backup-0"] and file_ops_mode:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="Files already there were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        went_on = ["file-0 to a.json", "failed"] if error == errno.ENOENT else []
+        assert events == (
+            ["a.json to backup-0"]
+            + ["lookup failed"] * file_ops_mode
+            + went_on
+            + ["backup-0 to a.json"]
+        )
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"old-a"}
+
+    def test_an_original_moved_aside_as_the_download_is_interrupted_twice_is_put_back(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The rename that moves the original aside takes effect, and the download is
+        # interrupted as it returns, and again as staging is looked up for the original:
+        # the rollback looks for it there all the same, and puts it back.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            events.append(f"{name} to {dst_name}")
+            if dst_name == "backup-0":
+                raise KeyboardInterrupt
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and events == ["a.json to backup-0"]:
+                events.append("interrupted again")
+                raise KeyboardInterrupt
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["a.json to backup-0", "interrupted again", "backup-0 to a.json"]
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"old-a"}
+
+    def test_a_removal_that_took_effect_though_it_failed_is_not_said_to_have_failed(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The rollback removes the new a.json, and the removal takes effect but reports a
+        # failure (a lost reply): a.json gone, it is not named as a new file that could
+        # not be removed.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_unlink = _Dir.move, _Dir.unlink
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        def unlink(self: _Dir, name: str) -> None:
+            real_unlink(self, name)
+            if name == "a.json":
+                events.append("removed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "unlink", unlink),
+            pytest.raises(WeightsDownloadError, match="Files already there were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["removed"]
+        assert list(tmp_path.iterdir()) == []
+
+    def test_an_original_whose_move_aside_was_interrupted_is_not_said_to_be_lost(
+        self, tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+    ):
+        # Interrupted just before the original is moved aside, its backup cannot be
+        # looked up: staging may hold it. Not found there afterwards, it is not said to
+        # have been removed from it by another process.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                events.append("interrupted")
+                raise KeyboardInterrupt
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and events == ["interrupted"]:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            caplog.at_level(logging.WARNING, logger=_download.__name__),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["interrupted", "lookup failed"]
+        assert "removed from it by another process" not in caplog.text
+        assert "the originals of a.json are not in" in caplog.text
+        assert (tmp_path / "a.json").read_bytes() == b"old-a"
+
+    @pytest.mark.parametrize("lookup", ["fails", "is interrupted"])
+    @pytest.mark.parametrize("when", ["as it returns", "once recorded"])
+    @pytest.mark.parametrize("with_original", [False, True], ids=["new", "replacing"])
+    def test_an_interrupt_as_a_file_moves_in_is_not_replaced_by_a_failed_lookup_after(
+        self, tmp_path: Path, file_ops_mode: bool, with_original: bool, when: str, lookup: str
+    ):
+        # The rename that moves a file in takes effect, and the download is interrupted
+        # as it returns, or once the move has been recorded; the lookup of the file there
+        # then fails, or is interrupted again. The interrupt still ends the download, and
+        # the move is undone.
+        if with_original:
+            (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat, real_as_read = _Dir.move, _Dir.lstat, _download._as_read
+        interrupted = ["moved in"] + ["interrupted"] * (when == "once recorded")
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if name == "file-0":
+                events.append("moved in")
+                if when == "as it returns":
+                    raise KeyboardInterrupt
+
+        def as_read(name: str) -> str:
+            # Called just after the move is recorded.
+            if events == ["moved in"] and when == "once recorded":
+                events.append("interrupted")
+                raise KeyboardInterrupt
+            return real_as_read(name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "a.json" and events == interrupted:
+                events.append(f"lookup {lookup}")
+                if lookup == "fails":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                raise KeyboardInterrupt
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_download, "_as_read", as_read),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == [*interrupted, f"lookup {lookup}"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"] * with_original
+        if with_original:
+            assert (tmp_path / "a.json").read_bytes() == b"old-a"
+
+    @pytest.mark.parametrize("listing_fails", [False, True], ids=["listed", "listing-failed"])
+    def test_a_move_in_that_took_effect_though_it_failed_is_undone_if_the_lookup_after_fails(
+        self, tmp_path: Path, file_ops_mode: bool, listing_fails: bool
+    ):
+        # The rename that moves a file in takes effect but reports a failure (a lost
+        # reply). With paths, or with descriptors where staging cannot be listed, only
+        # the lookup of the file there after it tells, and it fails: the rollback looks
+        # again, and undoes the move.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if name == "file-0":
+                events.append("moved in")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def listdir(self: _Dir) -> list[str]:
+            if listing_fails and events and _is_staging_name(self.path.name):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_listdir(self)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            # The lookup after the move (in its finally), not one that tells whether a
+            # failed move took effect.
+            caller = traceback.extract_stack()[-2]
+            after = caller.name == "_move_all" and (caller.line or "").startswith("there = ")
+            if name == "a.json" and events == ["moved in"] and after:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["moved in", "lookup failed"]
+        assert "were restored" in str(raised.value)
+        assert not (tmp_path / "a.json").exists()
+
+    def test_a_move_in_known_not_to_have_taken_effect_is_not_taken_as_one_after_a_lookup_fails(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The rename that moves a.json in fails without taking effect (staging still lists
+        # the staged file) as another process makes a.json, and the lookup after it
+        # fails: the file there is not named as one where a new file was moved.
+        if not file_ops_mode:
+            pytest.skip("with paths, only the lookup after the move tells")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-0":
+                (tmp_path / "a.json").write_bytes(b"theirs")
+                events.append("failed")
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "a.json" and events == ["failed"]:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["failed", "lookup failed"]
+        assert (tmp_path / "a.json").read_bytes() == b"theirs"
+
+    def test_a_move_aside_that_took_effect_though_it_failed_keeps_the_original_another_replaced(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As test_a_move_aside_that_took_effect_though_it_failed_is_undone[EIO], where
+        # another download of the checkpoint (with paths, downloads do not take turns)
+        # moves its own a.json in before the name is looked up: the name finds a file, but
+        # not the original, which is kept in staging, and not said to be restored.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst_name == "backup-0":
+                events.append("moved aside")
+                (tmp_path / "a.json").write_bytes(b"theirs")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and events == ["moved aside"] and file_ops_mode:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="not entirely undone") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "the originals are kept in" in str(raised.value)
+        assert (tmp_path / "a.json").read_bytes() == b"theirs"
+        (staging,) = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+
+    @pytest.mark.parametrize("error", [errno.EIO, errno.ENOENT], ids=["EIO", "ENOENT"])
+    def test_an_entry_of_another_owner_alike_the_original_is_not_moved_back_once_it_is_gone(
+        self, tmp_path: Path, file_ops_mode: bool, error: int
+    ):
+        # Where staging could not be made private, someone else puts an entry with the
+        # original's size and modification time under the backup name, takes the
+        # original away, and the rename fails. Staging, looked up, tells that the entry
+        # there is not the original (another owner): it is not moved to a.json, though
+        # the name no longer finds the original.
+        if not file_ops_mode:
+            pytest.skip("with paths, staging is not looked up after a failed rename")
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        original = os.lstat(tmp_path / "a.json")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                planted = dst.path / dst_name
+                planted.write_bytes(b"other")
+                os.utime(planted, ns=(original.st_atime_ns, original.st_mtime_ns))
+                (self.path / name).unlink()
+                raise OSError(error, os.strerror(error))
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "backup-0" and found is not None:
+                return _resembling(found, found, uid=1)  # Theirs.
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "kept" not in str(raised.value)
+        if error == errno.ENOENT:
+            # The download went on: the new file is left in place of the original.
+            assert "left in place of originals" in str(raised.value)
+            assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        else:
+            assert "were restored" in str(raised.value)
+            assert not (tmp_path / "a.json").exists()
+
+    def test_an_entry_under_the_backup_name_is_not_moved_back_after_a_cross_device_failure(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The rename fails with EXDEV (the original is on another filesystem), which
+        # says that it moved nothing, as the original is taken away by another process:
+        # an entry under the backup name, though the name no longer finds the original,
+        # is not taken for it.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                (dst.path / dst_name).write_bytes(b"theirs")
+                (self.path / name).unlink()
+                raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+            real_move(self, name, dst, dst_name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            pytest.raises(WeightsDownloadError, match="were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert not (tmp_path / "a.json").exists()
+
+    def test_a_failed_move_aside_of_a_name_made_while_the_download_ran_is_not_unsure(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # a.json is new, so nothing was found there; another process makes it as the
+        # rename that would move an entry made since aside runs, and the rename fails
+        # (EIO), moving nothing. Not told from staging (with descriptors, its lookup
+        # fails), the name finding an entry is not taken as a sign that the rename took
+        # effect: the rollback says the files were restored and leaves theirs alone.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "backup-0":
+                events.append("failed")
+                (tmp_path / "a.json").write_bytes(b"theirs")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "backup-0" and events == ["failed"]:
+                events.append("looked up")
+                if file_ops_mode:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="were restored") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "kept" not in str(raised.value)
+        assert (tmp_path / "a.json").read_bytes() == b"theirs"
+        assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+
+    @pytest.mark.parametrize("with_original", [False, True], ids=["new", "replacing"])
+    def test_an_interrupt_as_the_lookup_after_a_failed_move_in_runs_ends_the_download(
+        self, tmp_path: Path, file_ops_mode: bool, with_original: bool
+    ):
+        # The rename that moves a.json in reports a failure that is not told apart from
+        # one that took effect (with descriptors, staging cannot be listed then), and the
+        # download is interrupted as a.json is looked up after it: the interrupt, not
+        # the failure, ends the download, once the move is undone.
+        if with_original:
+            (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-0":
+                events.append("failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            if events == ["failed"] and _is_staging_name(self.path.name):
+                events.append("not listed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_listdir(self)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if name == "a.json" and events[:1] == ["failed"] and "interrupted" not in events:
+                events.append("interrupted")
+                raise KeyboardInterrupt
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["failed"] + ["not listed"] * file_ops_mode + ["interrupted"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"] * with_original
+        if with_original:
+            assert (tmp_path / "a.json").read_bytes() == b"old-a"
+
+    @pytest.mark.parametrize(
+        "listing", ["lists it", "fails, then lists it", "fails", "fails, then theirs goes"]
+    )
+    def test_a_failed_move_in_is_not_taken_for_one_where_another_download_moved_a_file_alike(
+        self, tmp_path: Path, file_ops_mode: bool, listing: str
+    ):
+        # The rename that moves a.json in fails without taking effect (a.json is in use),
+        # and with descriptors staging cannot be listed then, so the failure is not told
+        # apart from one that took effect. Another download of the checkpoint (with
+        # paths, downloads do not take turns) has just moved its own a.json in: the same
+        # size and, where the clock is coarse (FAT keeps 2 s), modification time, under
+        # another number. Staging, listed afresh, still holds the staged file, so the
+        # other download's file is not taken for this one's, nor removed; nor if staging
+        # can only be listed as the move is undone, nor if it cannot be listed then
+        # either, which the error says, unless the file is gone by the time the move is
+        # undone (the other download undid its own).
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+        events: list[str] = []
+        unlisted = [int(file_ops_mode) + (listing != "lists it") + (listing == "fails")]
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-0":
+                staged = os.lstat(self.path / name)
+                theirs = tmp_path / "a.json"
+                theirs.write_bytes(b"new-a")
+                os.utime(theirs, ns=(staged.st_atime_ns, staged.st_mtime_ns))
+                events.append("failed")
+                raise PermissionError(errno.EACCES, "In use by another process")
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            if events == ["failed"] and unlisted[0] and _is_staging_name(self.path.name):
+                unlisted[0] -= 1
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_listdir(self)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            # Once the listings have failed, the next lookup of a.json is the rollback's.
+            if (
+                listing == "fails, then theirs goes"
+                and name == "a.json"
+                and not unlisted[0]
+                and events == ["failed"]
+            ):
+                (tmp_path / "a.json").unlink()
+                events.append("theirs removed")
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "listdir", listdir),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        message = str(raised.value)
+        assert unlisted == [0]
+        if listing == "fails":
+            assert "these destinations may hold the new files" in message
+            assert "could not be told" in message and message.endswith(": a.json.")
+        else:
+            assert message.endswith("Files already there were restored.")
+        if listing == "fails, then theirs goes":
+            assert events == ["failed", "theirs removed"]
+            assert list(tmp_path.iterdir()) == []
+        else:
+            assert events == ["failed"]
+            assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+            assert (tmp_path / "a.json").read_bytes() == b"new-a"
+
+    def test_a_failed_move_in_is_not_taken_for_one_where_a_file_unlike_the_new_one_is_there(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # The rename that moves a.json in fails, not told apart from one that took
+        # effect (with descriptors, staging cannot be listed then); the staged file has
+        # been taken from staging, and another process has made a.json, unlike the new
+        # file: it is not named as a destination where a new file was moved.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_listdir = _Dir.move, _Dir.listdir
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-0":
+                # Made before the staged file is taken, so that it cannot get its number.
+                (tmp_path / "a.json").write_bytes(b"theirs, longer")
+                (self.path / name).unlink()
+                events.append("failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def listdir(self: _Dir) -> list[str]:
+            if events == ["failed"] and file_ops_mode and _is_staging_name(self.path.name):
+                events.append("not listed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_listdir(self)
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "listdir", listdir),
+            pytest.raises(WeightsDownloadError, match="were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == ["failed"] + ["not listed"] * file_ops_mode
+        assert (tmp_path / "a.json").read_bytes() == b"theirs, longer"
+
+    def test_a_failed_move_in_told_apart_is_not_taken_for_one_where_another_owner_s_file_alike_is(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Where staging could not be made private, someone else takes the staged file
+        # from it and puts a file with its size and modification time where it goes; the
+        # rename fails. Staging no longer holds the staged file, but the file there has
+        # another owner: the failure is told apart from one that took effect, and their
+        # file is neither taken for the new one nor removed.
+        if not file_ops_mode:
+            pytest.skip("with paths, only the lookup after the move tells")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-0":
+                staged = os.lstat(self.path / name)
+                # Made before the staged file is taken, so that it cannot get its number.
+                theirs = tmp_path / "a.json"
+                theirs.write_bytes(b"new-a")
+                os.utime(theirs, ns=(staged.st_atime_ns, staged.st_mtime_ns))
+                (self.path / name).unlink()
+                events.append("failed")
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            found = real_lstat(self, name)
+            if name == "a.json" and found is not None and events == ["failed"]:
+                return _resembling(found, found, uid=1)  # Theirs.
+            return found
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            pytest.raises(WeightsDownloadError, match="were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+
+    def test_a_removal_that_took_effect_though_it_failed_is_not_said_to_fail_once_a_file_is_made(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As test_a_removal_that_took_effect_though_it_failed_is_not_said_to_have_failed,
+        # where another process makes a.json just after the removal (under another
+        # number): the name finds a file, but not the new one, so the removal took effect.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_unlink = _Dir.move, _Dir.unlink
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-1":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+
+        def unlink(self: _Dir, name: str) -> None:
+            if name != "a.json":
+                return real_unlink(self, name)
+            # Made before the new file is removed, so that it cannot get its number.
+            (tmp_path / "theirs.tmp").write_bytes(b"theirs")
+            real_unlink(self, name)
+            os.rename(tmp_path / "theirs.tmp", tmp_path / "a.json")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "unlink", unlink),
+            pytest.raises(WeightsDownloadError, match="Files already there were restored"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"theirs"}
+
+    @pytest.mark.parametrize("during", ["move back", "removal", "description"])
+    def test_an_interrupt_while_the_move_is_undone_says_where_the_files_are(
+        self, tmp_path: Path, file_ops_mode: bool, during: str, caplog: pytest.LogCaptureFixture
+    ):
+        # A move fails, and the download is interrupted while it is undone, or while what
+        # could not be undone (a.json's original, here) is described: the warning names
+        # the new files moved in, and the originals kept in staging.
+        (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {name: f"https://storage/{name[0]}" for name in ["a.json", "b.json", "c.json"]}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_unlink = _Dir.move, _Dir.unlink
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name == "file-2":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            if during == "move back" and name == "backup-0":
+                raise KeyboardInterrupt
+            if during == "description" and name == "backup-0":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def unlink(self: _Dir, name: str) -> None:
+            if during == "removal" and name == "b.json":
+                raise KeyboardInterrupt
+            real_unlink(self, name)
+
+        def describe(staging: _Dir, failed: list[Any]) -> str:
+            raise KeyboardInterrupt
+
+        bodies = {
+            "https://storage/a": b"new-a",
+            "https://storage/b": b"new-b",
+            "https://storage/c": b"new-c",
+        }
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "unlink", unlink),
+            patch.object(_download, "_describe", describe)
+            if during == "description"
+            else nullcontext(),
+            caplog.at_level(logging.WARNING, logger=_download.__name__),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert "Interrupted while undoing the move" in caplog.text
+        assert "may still be there (a.json, b.json)" in caplog.text
+        assert "lists them): a.json as backup-0." in caplog.text
+        (staging,) = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert json.loads((staging / "manifest.json").read_text())["backup-0"] == "a.json"
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
 
     @pytest.mark.parametrize("max_open", [32, 3])
     def test_existing_directories_are_held_open_while_the_files_download(
@@ -4857,6 +7198,73 @@ class TestExternalWeights:
         assert (tmp_path / "a" / "x" / "w.bin").read_bytes() == b"new-a"
         assert (tmp_path / "x" / "w.bin").read_bytes() == b"new-b"
 
+    def test_directories_that_cannot_be_held_open_leave_no_descriptor_open(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A FUSE filesystem asks its server for a directory's attributes again when it is
+        # fstat-ed (sshfs with -o attr_timeout=0), which can fail (EIO) once it is open.
+        # Each such directory is left out, however many there are, and not kept open.
+        if not file_ops_mode:
+            pytest.skip("with paths, no directory is held open")
+        dirs = ["a", "b", "c"]
+        for d in dirs:
+            (tmp_path / d).mkdir()
+            (tmp_path / d / "w.bin").write_bytes(b"old")
+        service_client, _, _ = _clients(
+            _urls_response({f"{d}/w.bin": f"https://storage/{d}" for d in dirs})
+        )
+        existing = {_identity(os.lstat(tmp_path / d)) for d in dirs}
+        failed: set[tuple[int, int] | None] = set()
+        real_fstat = os.fstat
+
+        def fstat(fd: int) -> os.stat_result:
+            found = real_fstat(fd)
+            if _identity(found) in existing - failed:
+                failed.add(_identity(found))
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return found
+
+        before = _directory_descriptors()
+        bodies = {f"https://storage/{d}": f"new-{d}".encode() for d in dirs}
+        with _patched(service_client, bodies), patch.object(os, "fstat", fstat):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert failed == existing
+        assert _directory_descriptors() == before
+        for d in dirs:
+            assert (tmp_path / d / "w.bin").read_bytes() == f"new-{d}".encode()
+
+    @pytest.mark.parametrize("failure", ["error", "interrupt"])
+    @pytest.mark.parametrize("opened", ["directory", "subdirectory"])
+    def test_a_directory_that_cannot_be_stat_ed_once_open_is_closed(
+        self, tmp_path: Path, file_ops_mode: bool, failure: str, opened: str
+    ):
+        # fstat can fail on a filesystem that asks a server (see above), or be interrupted
+        # while it waits for one.
+        if not file_ops_mode:
+            pytest.skip("with paths, no descriptor is opened")
+        (tmp_path / "sub").mkdir()
+        target = _identity(os.lstat(tmp_path / "sub" if opened == "subdirectory" else tmp_path))
+        real_fstat = os.fstat
+
+        def fstat(fd: int) -> os.stat_result:
+            found = real_fstat(fd)
+            if _identity(found) == target:
+                if failure == "interrupt":
+                    raise KeyboardInterrupt
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return found
+
+        raised = KeyboardInterrupt if failure == "interrupt" else OSError
+        before = _directory_descriptors()
+        with _Dir.open(tmp_path) as root:
+            with patch.object(os, "fstat", fstat), pytest.raises(raised):
+                if opened == "subdirectory":
+                    root.subdir("sub")
+                else:
+                    _Dir.open(tmp_path)
+        assert _directory_descriptors() == before
+
     def test_no_directory_is_open_twice_while_files_are_moved_into_it(
         self, tmp_path: Path, file_ops_mode: bool
     ):
@@ -4997,7 +7405,7 @@ class TestExternalWeights:
             if name == "c.json" and found is not None and lost:
                 values = list(found)
                 values[1] += 1000  # st_ino
-                return os.stat_result(values)
+                return _restat(values, found)
             return found
 
         def roll_back(*args: Any) -> list[Any]:
@@ -5079,7 +7487,7 @@ class TestExternalWeights:
                 values[1] += 1000  # st_ino
             if staging == "shared-theirs":
                 values[4] += 1  # st_uid
-            return os.stat_result(values)
+            return _restat(values, found)
 
         bodies = {
             "https://storage/a": b"new-a",
@@ -5147,7 +7555,7 @@ class TestExternalWeights:
             if name == "b.json" and found is not None and planted.startswith("theirs"):
                 values = list(found)
                 values[4] += 1  # st_uid
-                return os.stat_result(values)
+                return _restat(values, found)
             return found
 
         def listdir(self: _Dir) -> list[str]:
@@ -5589,6 +7997,47 @@ class TestExternalWeights:
             (staging,) = tmp_path.glob(".*.download")
             assert (staging / "backup-0").read_bytes() == b"old-a"
 
+    @pytest.mark.parametrize("theirs", [False, True], ids=["gone", "replaced"])
+    def test_a_directory_renamed_after_its_last_file_is_noticed_once_all_are_in(
+        self, tmp_path: Path, file_ops_mode: bool, theirs: bool
+    ):
+        # sub is renamed just after its last file moves in (and, if *theirs*, another
+        # directory is put in its place); a file of another directory, z, is moved in
+        # after, so sub is not looked up again. With paths, the check once all files are
+        # in must look at every directory moved into, not only the last, and take one
+        # that is gone for one renamed.
+        names = ["sub/a.bin", "sub/d.bin", "z/e.bin"]
+        urls = {name: f"https://storage/{i}" for i, name in enumerate(names)}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if name.startswith("file-") and dst_name == "d.bin":
+                (tmp_path / "sub").rename(tmp_path / "renamed")
+                if theirs:
+                    (tmp_path / "sub").mkdir()
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_Dir, "move", move),
+        ):
+            if file_ops_mode:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            else:
+                with pytest.raises(WeightsDownloadError, match="was renamed or replaced"):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        for name in ("a.bin", "d.bin"):
+            assert (tmp_path / "renamed" / name).read_bytes() == b"new"
+        if file_ops_mode:
+            assert (tmp_path / "z" / "e.bin").read_bytes() == b"new"
+        else:
+            # Taken out again, with the directory made for it.
+            assert not (tmp_path / "z").exists()
+        if theirs:
+            assert list((tmp_path / "sub").iterdir()) == []
+
     def test_a_new_parent_swapped_for_a_link_is_not_followed(
         self, tmp_path: Path, file_ops_mode: bool
     ):
@@ -5668,7 +8117,7 @@ class TestExternalWeights:
                 return found
             fields = list(found)
             fields[4] = found.st_uid + 1  # st_uid
-            return os.stat_result(fields)
+            return _restat(fields, found)
 
         with (
             _patched(service_client, {"https://storage/a": b"new"}),
@@ -5758,9 +8207,9 @@ class TestExternalWeights:
     ):
         # Once no other is left to close, the directories above the one used are closed
         # too, and opened again (and checked) when they are needed: for a file higher up
-        # the path, for "z" after it, and to undo the move. Otherwise each directory on
-        # the path takes a descriptor: one deep enough runs the process out of them, and
-        # undoing the move can then fail too, for want of one to open "0" again.
+        # the path, and to undo the move. Otherwise each directory on the path takes a
+        # descriptor: one deep enough runs the process out of them, and undoing the move
+        # can then fail too, for want of one to open "0" again.
         parts = ["d"] * 80
         names = ["0/x.bin", "/".join([*parts, "w.bin"]), "/".join([*parts[:40], "v.bin"])]
         names.append("z/y.bin")
@@ -6051,6 +8500,134 @@ class TestExternalWeights:
         else:
             assert not (tmp_path / "b.json").exists()
 
+    def test_a_new_file_another_download_moves_aside_and_back_is_still_undone(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Another download of the checkpoint moves the new a.json aside (as its original)
+        # just after it lands, before it is looked up, and moves its own in (as long, but
+        # written later). That one then fails, and moves the new a.json back over its own.
+        # When this download then fails, the a.json there is the one it moved in, and is
+        # taken out: there was none before.
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+        aside = tmp_path / "aside"
+        aside.mkdir()
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                os.replace(aside / "a.json", tmp_path / "a.json")
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+            if dst_name == "a.json" and name.startswith("file-"):
+                os.rename(tmp_path / "a.json", aside / "a.json")
+                (aside / "theirs").write_bytes(b"new-a")
+                later = (aside / "a.json").stat().st_mtime_ns + 10**10
+                os.utime(aside / "theirs", ns=(later, later))
+                os.rename(aside / "theirs", tmp_path / "a.json")
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with _patched(service_client, bodies), patch.object(_Dir, "move", move):
+            with pytest.raises(WeightsDownloadError, match="Files already there were restored"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["aside"]
+
+    def test_a_file_seen_as_theirs_just_after_the_move_is_not_taken_for_the_new_one_later(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Just after a.json is moved in, another process moves it away (another download
+        # of the checkpoint, holding it aside) and puts a file of its own there (another
+        # size): the lookup after the move sees that it is not the new file. Later,
+        # before the rollback, that process replaces it again, with a file as long as the
+        # new one and of the same modification time (a 2 s FAT clock). The download saw
+        # that the file there was not its own: the rollback does not take the later one
+        # for it, though it looks like it (but for its number).
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+        aside = tmp_path / "aside"
+        aside.mkdir()
+        staged_mtime: list[int] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                (aside / "later").write_bytes(b"NEW-A")
+                os.utime(aside / "later", ns=(staged_mtime[0], staged_mtime[0]))
+                os.replace(aside / "later", tmp_path / "a.json")
+                raise OSError("disk full")
+            if dst_name == "a.json" and name.startswith("file-"):
+                staged_mtime.append((self.path / name).stat().st_mtime_ns)
+            real_move(self, name, dst, dst_name)
+            if dst_name == "a.json" and name.startswith("file-"):
+                os.rename(tmp_path / "a.json", aside / "a.json")
+                (aside / "theirs").write_bytes(b"theirs, longer")
+                os.rename(aside / "theirs", tmp_path / "a.json")
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with _patched(service_client, bodies), patch.object(_Dir, "move", move):
+            with pytest.raises(WeightsDownloadError, match=r"left as they are: a\.json"):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"NEW-A"
+        assert (aside / "a.json").read_bytes() == b"new-a"
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    @pytest.mark.parametrize("with_original", [False, True])
+    def test_a_new_file_whose_time_changes_as_it_moves_in_is_named_where_left_on_rollback(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        with_original: bool,
+        interrupted: bool,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        # The filesystem sets a written file's modification time when it really closes
+        # it, which the rename makes it do (an SMB client that defers the close of a file
+        # it holds a lease on, and a server that sets the write time then): the new
+        # a.json, looked up just after it moves in, does not look like the staged copy
+        # did just before. Nothing tells it from a file another process has written there
+        # since, so when a later move fails, or the download is interrupted as the rename
+        # takes effect, it is left there, but named, and the original kept in staging.
+        if with_original:
+            (tmp_path / "a.json").write_bytes(b"old-a")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if name.startswith("file-") and dst_name == "b.json":
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            real_move(self, name, dst, dst_name)
+            if name.startswith("file-") and dst_name == "a.json":
+                later = os.stat(dst.path / dst_name).st_mtime_ns + 1_500_000_000
+                os.utime(dst.path / dst_name, ns=(later, later))
+                if interrupted:
+                    raise KeyboardInterrupt
+
+        bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "move", move),
+            caplog.at_level(logging.WARNING, logger="tinker_cookbook.weights._download"),
+        ):
+            with pytest.raises(
+                KeyboardInterrupt if interrupted else WeightsDownloadError
+            ) as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        said = caplog.text if interrupted else str(raised.value)
+        assert (tmp_path / "a.json").read_bytes() == b"new-a"
+        if with_original:
+            assert "a.json as backup-0" in said
+            (staging,) = tmp_path.glob(".*.download")
+            assert (staging / "backup-0").read_bytes() == b"old-a"
+        else:
+            assert "do not look like them" in said
+            assert "left as they are: a.json." in said
+            assert "were restored" not in said
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
+
     @pytest.mark.parametrize("with_originals", [False, True])
     @pytest.mark.parametrize(
         "how", ["replaced", "removed_then_made", "rewritten", "same_time_resized", "same_time_link"]
@@ -6088,7 +8665,9 @@ class TestExternalWeights:
                 other.write_bytes(b"new A, longer")
             else:
                 other.symlink_to("new A")  # As long as the new file.
-            os.utime(other, ns=(mtime, mtime), follow_symlinks=False)
+            # Not following the link only for the link: Windows cannot (os.utime is
+            # not in os.supports_follow_symlinks there).
+            os.utime(other, ns=(mtime, mtime), follow_symlinks=how != "same_time_link")
             other.replace(tmp_path / "a.json")
             written.append(how)
 
@@ -6131,15 +8710,16 @@ class TestExternalWeights:
         else:
             assert not (tmp_path / "b.json").exists()
 
-    @pytest.mark.parametrize("theirs", [False, True])
+    @pytest.mark.parametrize("theirs", [None, "replaced", "rewritten"])
     def test_a_new_file_whose_staged_copy_could_not_be_looked_up_is_known_by_its_number(
-        self, tmp_path: Path, file_ops_mode: bool, theirs: bool
+        self, tmp_path: Path, file_ops_mode: bool, theirs: str | None
     ):
         # With a descriptor, the staged copy of a.json cannot be looked up just before it
         # is moved in (the share drops for a moment), so what it looks like is not known:
         # the new file is told apart from another process's by its identity, taken as it
-        # was staged. A later move fails, and the rollback takes the new file out, but
-        # leaves one another process has put in its place.
+        # was staged, and by how it looks once moved in. A later move fails, and the
+        # rollback takes the new file out, but leaves one another process has put in its
+        # place, or written into it in place (keeping its number) since.
         if not file_ops_mode:
             pytest.skip("with paths, the staged copy must be found before it is moved")
         urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
@@ -6157,10 +8737,13 @@ class TestExternalWeights:
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             if dst_name == "b.json":
+                if theirs == "rewritten":
+                    (tmp_path / "a.json").write_bytes(b"new A")
+                    os.utime(tmp_path / "a.json", ns=(10**18, 10**18))
                 raise OSError("disk full")
             real_move(self, name, dst, dst_name)
             moved[name] = dst_name
-            if theirs:
+            if theirs == "replaced":
                 (tmp_path / "other").write_bytes(b"new A")
                 (tmp_path / "other").replace(tmp_path / "a.json")
 
@@ -6177,6 +8760,72 @@ class TestExternalWeights:
         assert sorted(p.name for p in tmp_path.iterdir()) == (["a.json"] if theirs else [])
         if theirs:
             assert (tmp_path / "a.json").read_bytes() == b"new A"
+
+    @pytest.mark.parametrize("with_originals", [False, True])
+    @pytest.mark.parametrize("staged", ["looked-up", "not-looked-up"])
+    @pytest.mark.parametrize("staging", ["private", "shared"])
+    def test_a_file_put_in_place_of_a_new_one_that_cannot_be_looked_up_is_left_alone(
+        self, tmp_path: Path, file_ops_mode: bool, with_originals: bool, staged: str, staging: str
+    ):
+        # The rename that moves a.json into place takes effect, and another download of
+        # the checkpoint at once puts its own a.json there: as many bytes, written at
+        # another time. The lookup of the file there then fails (the share drops for a
+        # moment), so the new file's identity is not taken, and the move fails (or a
+        # later one does). With a descriptor, the staged copy may not have been looked
+        # up just before the move either: the file there is then told apart by its
+        # identity. The rollback leaves their file, and keeps the original in staging.
+        if staged == "not-looked-up" and not file_ops_mode:
+            pytest.skip("with paths, the staged copy must be found before it is moved")
+        if with_originals:
+            (tmp_path / "a.json").write_bytes(b"old a")
+            (tmp_path / "b.json").write_bytes(b"old b")
+        urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        events: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst_name == "b.json" and name.startswith("file-"):
+                raise OSError("disk full")
+            real_move(self, name, dst, dst_name)
+            if dst_name == "a.json" and name.startswith("file-"):
+                events.append("moved in")
+                (tmp_path / "other").write_bytes(b"new A")
+                os.utime(tmp_path / "other", ns=(10**18, 10**18))
+                (tmp_path / "other").replace(tmp_path / "a.json")
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            # The staged copy of a.json, just before it is moved; the file there, just after.
+            if sys._getframe(1).f_code is _download._move_all.__code__ and (
+                (name.startswith("file-") and staged == "not-looked-up" and not events)
+                or (name == "a.json" and events[-1:] == ["moved in"])
+            ):
+                events.append(f"{name} not looked up")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        bodies = {"https://storage/a": b"new a", "https://storage/b": b"new b"}
+        with (
+            _patched(service_client, bodies),
+            _shared_staging(tmp_path) if staging == "shared" else nullcontext(),
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+        ):
+            with pytest.raises(WeightsDownloadError, match="Failed to move") as raised:
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert events == (["file-0 not looked up"] if staged == "not-looked-up" else []) + [
+            "moved in",
+            "a.json not looked up",
+        ]
+        assert (tmp_path / "a.json").read_bytes() == b"new A"
+        if with_originals:
+            assert (tmp_path / "b.json").read_bytes() == b"old b"
+            assert "a.json as backup-0" in str(raised.value)
+            (staging_dir,) = tmp_path.glob(".*.download")
+            assert (staging_dir / "backup-0").read_bytes() == b"old a"
+        else:
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json"]
 
     @pytest.mark.parametrize("with_original", [False, True])
     def test_a_move_in_that_took_effect_is_undone_though_it_cannot_be_looked_up_after(
@@ -6244,7 +8893,7 @@ class TestExternalWeights:
                 return found
             fields = list(found)
             fields[1] = 999999999  # st_ino
-            return os.stat_result(fields)
+            return _restat(fields, found)
 
         urls = {"adapter_config.json": "https://storage/a", "weights.bin": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
@@ -6259,7 +8908,9 @@ class TestExternalWeights:
         assert (tmp_path / "weights.bin").read_bytes() == b"w" * 5000
 
     @pytest.mark.skipif(sys.platform != "linux", reason="finds open files through /proc")
-    @pytest.mark.parametrize("in_use", ["nothing", "original", "destination"])
+    @pytest.mark.parametrize(
+        "in_use", ["nothing", "original", "destination", "lookup", "interrupted", "lost reply"]
+    )
     def test_a_filesystem_where_moving_a_file_changes_its_id_is_rolled_back(
         self, tmp_path: Path, file_ops_mode: bool, in_use: str
     ):
@@ -6273,7 +8924,7 @@ class TestExternalWeights:
                 return found
             fields = list(found)
             fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
-            return os.stat_result(fields)
+            return _restat(fields, found)
 
         def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
             found = real_stat(path, dir_fd=dir_fd, **kwargs)
@@ -6289,7 +8940,8 @@ class TestExternalWeights:
         (tmp_path / "config.json").write_bytes(b"old config")
         urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
-        real_move = _Dir.move
+        real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
+        moved: list[str] = []
 
         def config_in_use(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
             # The original, before it is moved aside; or the name, once it has been.
@@ -6298,6 +8950,38 @@ class TestExternalWeights:
             ):
                 raise PermissionError(errno.EACCES, "In use by another process")
             real_move(self, name, dst, dst_name)
+            moved.append(dst_name)
+            # Or the move of adapter.bin in is interrupted as it returns, or reports a
+            # failure though it took effect (a lost reply), and with descriptors staging
+            # cannot be listed then: the file there does not have the staged file's
+            # number, and only staging, listed afresh, tells that it was moved in.
+            if dst_name == "adapter.bin" and in_use == "interrupted":
+                raise KeyboardInterrupt
+            if dst_name == "adapter.bin" and in_use == "lost reply":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        def listdir(self: _Dir) -> list[str]:
+            if (
+                in_use == "lost reply"
+                and file_ops_mode
+                and moved == ["adapter.bin"]
+                and _is_staging_name(self.path.name)
+            ):
+                moved.append("not listed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_listdir(self)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            # Or the lookup of adapter.bin just after it moves in fails (the share drops
+            # for a moment): what its new number is is not known before the rollback.
+            if (
+                in_use == "lookup"
+                and moved[-1:] == ["adapter.bin"]
+                and sys._getframe(1).f_code is _download._move_all.__code__
+            ):
+                moved.append("not looked up")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
 
         bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
         with (
@@ -6305,9 +8989,14 @@ class TestExternalWeights:
             patch.object(os, "stat", fake_stat),
             patch.object(os, "fstat", fake_fstat),
             patch.object(_Dir, "move", config_in_use),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "listdir", listdir),
         ):
             if in_use == "nothing":
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+            elif in_use == "interrupted":
+                with pytest.raises(KeyboardInterrupt):
+                    download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
             else:
                 with pytest.raises(WeightsDownloadError, match="were restored"):
                     download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
@@ -6402,7 +9091,7 @@ class TestExternalWeights:
                 return result
             fields = list(result)
             fields[2] = result.st_dev + 1  # st_dev
-            return os.stat_result(fields)
+            return _restat(fields, result)
 
         with (
             _patched(service_client, {}) as urlopen,
@@ -7469,3 +10158,1303 @@ class TestSlowBodiesOverHTTP:
             )
 
         assert (tmp_path / "staged").read_bytes() == b"abcd"
+
+
+# Move-phase bookkeeping when lookups that would tell what a failed rename did fail too.
+
+
+def _originals_in_staging(root: Path) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    for staging in root.iterdir():
+        if _is_staging_name(staging.name):
+            for entry in staging.iterdir():
+                if entry.name.startswith("backup-"):
+                    found[entry.name] = entry.read_bytes()
+    return found
+
+
+@pytest.mark.parametrize("lookups", ["fail", "are interrupted"])
+def test_a_lost_reply_moving_aside_then_failed_lookups_does_not_hide_the_original(
+    tmp_path: Path, file_ops_mode: bool, lookups: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The rename that moves a.json's original aside takes effect but reports a failure
+    # (a lost reply: the share dropped), and the lookups that would tell where the
+    # original went fail too (the share is still down), or the download is interrupted
+    # in the first of them. With descriptors, those are the lookup in staging and the
+    # lookup of a.json; with paths, the lookup of a.json. The original is put back (the
+    # rollback, once the lookups work again, finds it in staging), and where the lookups
+    # fail rather than being interrupted, the error says the files were restored.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+    failing = {"backup-0", "a.json"} if file_ops_mode else {"a.json"}
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "backup-0" and not events:
+            events.append("moved aside, reply lost")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if events and events[0] == "moved aside, reply lost" and name in failing:
+            failing.discard(name)
+            events.append(f"lookup of {name}")
+            if lookups == "are interrupted":
+                failing.clear()
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    message = ""
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+    ):
+        try:
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+        except WeightsDownloadError as e:
+            assert lookups == "fail"
+            message = str(e)
+        except KeyboardInterrupt:
+            assert lookups == "are interrupted"
+
+    assert events[0] == "moved aside, reply lost" and len(events) >= 2, events
+    # Once the lookups work again, the rollback finds the original in staging and puts
+    # it back.
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"old-a"}, (
+        f"original in staging {_originals_in_staging(tmp_path)}, "
+        f"message={message!r}, logs={caplog.text!r}"
+    )
+    if lookups == "fail":
+        assert message.endswith("Files already there were restored."), message
+
+
+def test_a_lost_reply_moving_aside_with_enoent_then_a_failed_lookup_of_the_name_goes_on(
+    tmp_path: Path, file_ops_mode: bool
+) -> None:
+    # The rename that moves a.json's original aside takes effect but reports ENOENT (a
+    # retried rename), and the lookup of a.json that would tell fails (with
+    # descriptors, so does the lookup in staging first). After ENOENT the download
+    # goes on: staging's entry under the backup name looks like the original, so it is
+    # taken for it, and the download ends as any other, replacing it.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+    failing = {"backup-0", "a.json"} if file_ops_mode else {"a.json"}
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "backup-0" and not events:
+            events.append("moved aside, ENOENT")
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if events and name in failing:
+            failing.discard(name)
+            events.append(f"lookup of {name} failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved aside, ENOENT"] + ["lookup of backup-0 failed"] * file_ops_mode + [
+        "lookup of a.json failed"
+    ]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+        "a.json": b"new-a",
+        "b.json": b"new-b",
+    }
+
+
+@pytest.mark.parametrize("again", ["interrupted", "failed"])
+def test_an_interrupt_twice_where_no_file_was_is_not_said_to_hide_an_original(
+    tmp_path: Path, file_ops_mode: bool, again: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # b.json has no original. The download is interrupted as its (absent) entry is to
+    # be moved aside, and staging's lookup for it is interrupted again, or fails:
+    # nothing is said about an original of b.json, which never existed.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "b.json" and dst_name == "backup-1":
+            events.append("interrupted")
+            raise KeyboardInterrupt
+        real_move(self, name, dst, dst_name)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "backup-1" and events == ["interrupted"]:
+            events.append(f"lookup {again}")
+            if again == "failed":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            raise KeyboardInterrupt
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["interrupted", f"lookup {again}"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"old-a"}
+    assert "originals of b.json" not in caplog.text, caplog.text
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("moved", ["interrupted", "reply lost"])
+@pytest.mark.parametrize("listing", ["fails", "is interrupted"])
+@pytest.mark.parametrize("as_undone", ["lists it", "fails"])
+def test_a_renumbered_file_moved_in_as_staging_cannot_be_listed_is_not_left_unsaid(
+    tmp_path: Path,
+    file_ops_mode: bool,
+    listing: str,
+    moved: str,
+    as_undone: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # FAT on Windows numbers a file by its directory and its place in it. The move of
+    # adapter.bin in takes effect, and the download is interrupted as it returns, or
+    # the move reports a failure (a lost reply; with descriptors, the listing of
+    # staging that would tell then fails); the listing that would tell (the file there
+    # does not have the staged file's number) fails, or is interrupted (which ends the
+    # download). Elsewhere, a file under another number would be another process's.
+    # The rollback lists staging again: if it can, adapter.bin, gone from staging, is
+    # the new file, and removed; if it cannot either, adapter.bin is left as it is, but
+    # named.
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def fat(found: os.stat_result, parent: int, name: str) -> os.stat_result:
+        if not stat.S_ISREG(found.st_mode):
+            return found
+        fields = list(found)
+        fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
+        return _restat(fields, found)
+
+    def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
+        found = real_stat(path, dir_fd=dir_fd, **kwargs)
+        if dir_fd is not None:
+            return fat(found, real_fstat(dir_fd).st_ino, os.fsdecode(path))
+        where = Path(os.fsdecode(path))
+        return fat(found, real_stat(where.parent).st_ino, where.name)
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        where = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return fat(real_fstat(fd), real_stat(where.parent).st_ino, where.name)
+
+    (tmp_path / "config.json").write_bytes(b"old config")
+    urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir = _Dir.move, _Dir.listdir
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "adapter.bin":
+            events.append(f"moved in, {moved}")
+            if moved == "interrupted":
+                raise KeyboardInterrupt
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def listdir(self: _Dir) -> list[str]:
+        if events and events[0].startswith("moved in") and _is_staging_name(self.path.name):
+            if not events[-1].startswith("listing"):
+                if moved == "reply lost" and file_ops_mode and len(events) == 1:
+                    events.append("first listing failed")
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                events.append(f"listing {listing}")
+                if listing == "fails":
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                raise KeyboardInterrupt
+            if as_undone == "fails" and events[-1] == f"listing {listing}":
+                events.append("listing fails again")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(os, "stat", fake_stat),
+        patch.object(os, "fstat", fake_fstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+    ):
+        try:
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+        except KeyboardInterrupt:
+            said = caplog.text
+            assert moved == "interrupted" or listing == "is interrupted", said
+        except WeightsDownloadError as e:
+            said = str(e)
+            assert moved == "reply lost" and listing == "fails", said
+        else:
+            pytest.fail("the download did not fail")
+
+    assert events == [f"moved in, {moved}"] + ["first listing failed"] * (
+        moved == "reply lost" and file_ops_mode
+    ) + [f"listing {listing}"] + ["listing fails again"] * (as_undone == "fails")
+    if as_undone == "lists it":
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+            "config.json": b"old config"
+        }
+        assert "adapter.bin" not in said, said
+        return
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
+        "adapter.bin": b"new",
+        "config.json": b"old config",
+    }
+    assert "these destinations may hold the new files" in said, said
+    assert said.rstrip().endswith("): adapter.bin."), said
+
+
+def test_an_original_moved_back_that_staging_cannot_show_is_not_said_to_be_kept_there(
+    tmp_path: Path, file_ops_mode: bool
+) -> None:
+    # Moving b.json in fails, so the move is undone: a.json's original is moved back,
+    # and that rename takes effect but reports a failure (a lost reply). Nothing tells
+    # that it took effect (with descriptors, the listing of staging fails too), and the
+    # lookup of backup-0 as the error is written fails. The error does not say that
+    # a.json's original is kept in staging, where it is not.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat, real_listdir = _Dir.move, _Dir.lstat, _Dir.listdir
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if dst_name == "b.json":
+            events.append("moving b.json in failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_move(self, name, dst, dst_name)
+        if name == "backup-0" and events == ["moving b.json in failed"]:
+            events.append("moved back, reply lost")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if (
+            name == "backup-0"
+            and events
+            and events[-1]
+            in (
+                "moved back, reply lost",
+                "listing failed",
+            )
+        ):
+            events.append("lookup of backup-0 failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    def listdir(self: _Dir) -> list[str]:
+        if events and events[-1] == "moved back, reply lost":
+            events.append("listing failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "listdir", listdir),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events[:2] == ["moving b.json in failed", "moved back, reply lost"], events
+    assert events[-1] == "lookup of backup-0 failed", events
+    assert (tmp_path / "a.json").read_bytes() == b"old-a"
+    assert "backup-0" not in _originals_in_staging(tmp_path)
+    assert "the originals are kept in" not in str(raised.value), str(raised.value)
+    assert "a.json" in str(raised.value), str(raised.value)
+
+
+@pytest.mark.parametrize("error", [errno.EIO, errno.ENOENT], ids=["EIO", "ENOENT"])
+def test_a_share_that_goes_down_as_an_original_is_moved_aside_is_not_said_restored(
+    tmp_path: Path, file_ops_mode: bool, error: int
+) -> None:
+    # The share drops as a.json's original is moved aside (the rename takes effect,
+    # its reply is lost, or a retry of it reports ENOENT) and stays down for the next
+    # operations, so every lookup that would tell where the original went fails: the
+    # error does not say the files were restored while a.json is missing, and names it.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    methods = ("move", "lstat", "listdir", "unlink", "_rmdir", "_unlink_closed", "create_file")
+    real = {m: getattr(_Dir, m) for m in methods}
+    failed: list[str] = []
+
+    def down(method: str) -> Callable[..., Any]:
+        def call(self: _Dir, *args: Any) -> Any:
+            if method == "move" and args[2] == "backup-0" and not failed:
+                real[method](self, *args)
+                failed.append("move aside, reply lost")
+                raise OSError(error, "the reply was lost")
+            if failed:
+                failed.append(method)
+                raise OSError(errno.EIO, "the share is down")
+            return real[method](self, *args)
+
+        return call
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", down("move")),
+        patch.object(_Dir, "lstat", down("lstat")),
+        patch.object(_Dir, "listdir", down("listdir")),
+        patch.object(_Dir, "unlink", down("unlink")),
+        patch.object(_Dir, "_rmdir", down("_rmdir")),
+        patch.object(_Dir, "_unlink_closed", down("_unlink_closed")),
+        patch.object(_Dir, "create_file", down("create_file")),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert failed[0] == "move aside, reply lost" and len(failed) > 1, failed
+    assert not (tmp_path / "a.json").exists()
+    assert _originals_in_staging(tmp_path) == {"backup-0": b"old-a"}
+    message = str(raised.value)
+    # The rename's error, not that of a lookup after it, is the one reported (after
+    # ENOENT the download goes on, and the next operation's is), and the original,
+    # which staging could not be looked in for, is not said to be gone from it.
+    assert ("the reply was lost" in message) is (error != errno.ENOENT), message
+    assert "were restored" not in message, message
+    assert "may be kept in" in message and "a.json as backup-0" in message, message
+
+
+def test_a_failed_move_aside_as_another_process_takes_the_original_is_not_said_restored(
+    tmp_path: Path, file_ops_mode: bool
+) -> None:
+    # The rename that would move a.json's original aside fails (EIO) without taking
+    # effect, as another process takes a.json away; with descriptors, the lookup in
+    # staging that would tell fails. The name no longer finds the original, and staging,
+    # looked in again, does not hold it either: where it went could not be told, which
+    # the error says, rather than that the files were restored.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if dst_name == "backup-0":
+            (self.path / name).unlink()
+            events.append("failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_move(self, name, dst, dst_name)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "backup-0" and events == ["failed"] and file_ops_mode:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    message = str(raised.value)
+    assert events == ["failed"] + ["lookup failed"] * file_ops_mode
+    assert "were restored" not in message, message
+    assert "the originals of a.json are not in" in message, message
+    assert "could not be told" in message, message
+    assert not (tmp_path / "a.json").exists()
+
+
+@pytest.mark.parametrize("as_undone", ["lists it", "fails"])
+def test_a_failed_move_in_whose_lookup_fails_does_not_remove_another_downloads_file(
+    tmp_path: Path, file_ops_mode: bool, as_undone: str
+) -> None:
+    # As in TestExternalWeights.test_a_failed_move_in_is_not_taken_for_one_where_another_
+    # download_moved_a_file_alike: the rename moving a.json in fails without taking
+    # effect, as another download of the checkpoint (one that does not take turns) has
+    # just moved its own a.json in, alike under another number; with descriptors,
+    # staging cannot be listed then. Here a.json cannot be looked up just after the
+    # failed move either (the share hiccups). The rollback, which lists staging again,
+    # does not remove the other download's a.json; if staging cannot be listed then
+    # either, it names a.json.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+    unlisted = [int(file_ops_mode), int(as_undone == "fails")]
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "file-0":
+            staged = os.lstat(self.path / name)
+            theirs = tmp_path / "a.json"
+            theirs.write_bytes(b"new-a")
+            os.utime(theirs, ns=(staged.st_atime_ns, staged.st_mtime_ns))
+            events.append("failed")
+            raise PermissionError(errno.EACCES, "In use by another process")
+        real_move(self, name, dst, dst_name)
+
+    def listdir(self: _Dir) -> list[str]:
+        when = int("lookup failed" in events)
+        if events and unlisted[when] and _is_staging_name(self.path.name):
+            unlisted[when] -= 1
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events and "lookup failed" not in events:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == (
+        ["failed"]
+        + ["not listed"] * file_ops_mode
+        + ["lookup failed"]
+        + ["not listed"] * (as_undone == "fails")
+    )
+    assert unlisted == [0, 0]
+    assert [p.name for p in tmp_path.iterdir()] == ["a.json"]
+    assert (tmp_path / "a.json").read_bytes() == b"new-a"
+    message = str(raised.value)
+    if as_undone == "fails":
+        assert "looked like them under other numbers" in message, message
+        assert message.endswith(": a.json."), message
+    else:
+        assert message.endswith("Files already there were restored."), message
+
+
+@pytest.mark.parametrize("listed_later", [False, True], ids=["never-listed", "listed-later"])
+def test_a_failed_move_in_whose_destination_cannot_be_looked_up_is_not_said_left(
+    tmp_path: Path, file_ops_mode: bool, listed_later: bool
+) -> None:
+    # The rename moving a.json in fails without taking effect; with descriptors, staging
+    # cannot be listed then; and a.json cannot be looked up, just after the move or by
+    # the rollback. Nothing is there: the message does not say a new file could not be
+    # removed from it, nor that what was there looked like one. If staging can be
+    # listed by the rollback, it still holds the staged file, which tells the move did
+    # not take effect: a.json is not named at all.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "file-0":
+            events.append("failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_move(self, name, dst, dst_name)
+
+    def listdir(self: _Dir) -> list[str]:
+        if _is_staging_name(self.path.name) and (
+            events == ["failed"]
+            or (not listed_later and events[-1:] == ["lookup failed"] and len(events) > 2)
+        ):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == (
+        ["failed"]
+        + ["not listed"] * file_ops_mode
+        + ["lookup failed"] * 2
+        + ["not listed"] * (not listed_later)
+    )
+    assert list(tmp_path.iterdir()) == []
+    message = str(raised.value)
+    assert "could not be removed" not in message, message
+    assert "looked like them" not in message, message
+    if listed_later:
+        assert message.endswith("Files already there were restored."), message
+    else:
+        assert message.endswith("and they could not be looked up): a.json."), message
+
+
+@pytest.mark.parametrize("number", ["kept", "renumbered"])
+@pytest.mark.parametrize("with_original", [False, True], ids=["new", "replacing"])
+def test_a_move_in_whose_lookup_fails_is_undone_once_staging_no_longer_holds_it(
+    tmp_path: Path, file_ops_mode: bool, with_original: bool, number: str
+) -> None:
+    # The rename moving a.json in takes effect but reports a failure (a lost reply),
+    # and neither staging (with descriptors) nor a.json can be looked up just after it.
+    # The rollback finds a.json under the staged file's number, or under another (as
+    # FAT gives a file that moves) with staging no longer holding the staged file: the
+    # move is undone.
+    if with_original:
+        (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def listdir(self: _Dir) -> list[str]:
+        if events == ["moved in, reply lost"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events and "lookup failed" not in events:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        found = real_lstat(self, name)
+        if number == "renumbered" and name == "a.json" and events and found is not None:
+            fields = list(found)
+            fields[1] = found.st_ino + 2**40  # st_ino
+            return _restat(fields, found)
+        return found
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError, match="Files already there were restored"),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved in, reply lost"] + ["not listed"] * file_ops_mode + ["lookup failed"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == (
+        {"a.json": b"old-a"} if with_original else {}
+    )
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_an_interrupted_rollback_names_a_destination_that_may_hold_the_new_file(
+    tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # As in test_a_renumbered_file_moved_in_as_staging_cannot_be_listed_is_not_left_
+    # unsaid (FAT: the move of adapter.bin in takes effect and gives it a new number,
+    # the download is interrupted as it returns, staging cannot be listed), and the
+    # download is interrupted again as the rollback looks adapter.bin up: the warning
+    # names adapter.bin, which holds the new file.
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def fat(found: os.stat_result, parent: int, name: str) -> os.stat_result:
+        if not stat.S_ISREG(found.st_mode):
+            return found
+        fields = list(found)
+        fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
+        return _restat(fields, found)
+
+    def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
+        found = real_stat(path, dir_fd=dir_fd, **kwargs)
+        if dir_fd is not None:
+            return fat(found, real_fstat(dir_fd).st_ino, os.fsdecode(path))
+        where = Path(os.fsdecode(path))
+        return fat(found, real_stat(where.parent).st_ino, where.name)
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        where = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return fat(real_fstat(fd), real_stat(where.parent).st_ino, where.name)
+
+    (tmp_path / "config.json").write_bytes(b"old config")
+    urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "adapter.bin":
+            events.append("moved in, interrupted")
+            raise KeyboardInterrupt
+
+    def listdir(self: _Dir) -> list[str]:
+        if events == ["moved in, interrupted"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "adapter.bin" and events == ["moved in, interrupted", "not listed"]:
+            events.append("interrupted again")
+            raise KeyboardInterrupt
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(os, "stat", fake_stat),
+        patch.object(os, "fstat", fake_fstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved in, interrupted", "not listed", "interrupted again"]
+    assert (tmp_path / "adapter.bin").read_bytes() == b"new"
+    assert "may still be there (adapter.bin)" in caplog.text, caplog.text
+
+
+def test_a_retried_rename_aside_that_staging_cannot_show_is_not_said_restored(
+    tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The rename moving a.json's original aside takes effect but reports ENOENT (a
+    # rename retried after its reply was lost), a.json is found gone, and backup-0
+    # cannot be looked up in staging; then the next lookup of a.json fails. The
+    # original, in staging, is put back, or named: the error does not say the files
+    # were restored while a.json is missing.
+    (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+    lookups_of_a = [0]
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "backup-0" and not events:
+            events.append("moved aside, ENOENT")
+            raise FileNotFoundError(errno.ENOENT, "retried rename")
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if events and "a.json failed" not in events:
+            if name == "backup-0":
+                events.append("backup-0 failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            if name == "a.json":
+                lookups_of_a[0] += 1
+                if lookups_of_a[0] == 2:
+                    events.append("a.json failed")
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved aside, ENOENT"] + ["backup-0 failed"] * (1 + file_ops_mode) + [
+        "a.json failed"
+    ]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"old-a"}
+    assert str(raised.value).endswith("Files already there were restored."), raised.value
+
+
+def test_an_interrupted_rollback_names_a_destination_a_move_in_may_have_reached(
+    tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # As test_an_interrupted_rollback_names_a_destination_that_may_hold_the_new_file,
+    # without /proc: the rename moving a.json in takes effect but reports a failure (a
+    # lost reply); with descriptors, staging cannot be listed then, and a.json cannot
+    # be looked up after it. The download is interrupted as the rollback looks a.json
+    # up: the warning names a.json, which holds the new file.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def listdir(self: _Dir) -> list[str]:
+        if events == ["moved in, reply lost"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events:
+            if "lookup failed" not in events:
+                events.append("lookup failed")
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            events.append("interrupted")
+            raise KeyboardInterrupt
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == (
+        ["moved in, reply lost"] + ["not listed"] * file_ops_mode + ["lookup failed", "interrupted"]
+    )
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"new-a"}
+    assert "may still be there (a.json)" in caplog.text, caplog.text
+
+
+def test_an_interrupted_rollback_names_a_renumbered_file_found_moved_in(
+    tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The rename moving a.json in takes effect, gives it a new number (as FAT does) and
+    # reports a failure (a lost reply); with descriptors, staging cannot be listed then,
+    # and a.json cannot be looked up after it. The rollback finds a.json under the new
+    # number and staging no longer holding the staged file: it is the new file. The
+    # download is interrupted as it is removed: the warning names a.json, which may still
+    # hold it.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat, real_unlink = (
+        _Dir.move,
+        _Dir.listdir,
+        _Dir.lstat,
+        _Dir.unlink,
+    )
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    def listdir(self: _Dir) -> list[str]:
+        if events == ["moved in, reply lost"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events and "lookup failed" not in events:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        found = real_lstat(self, name)
+        if name == "a.json" and events and found is not None:
+            fields = list(found)
+            fields[1] = found.st_ino + 2**40  # st_ino
+            return _restat(fields, found)
+        return found
+
+    def unlink(self: _Dir, name: str) -> None:
+        if name == "a.json" and events:
+            events.append("interrupted")
+            raise KeyboardInterrupt
+        real_unlink(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "unlink", unlink),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == (
+        ["moved in, reply lost"] + ["not listed"] * file_ops_mode + ["lookup failed", "interrupted"]
+    )
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"new-a"}
+    assert "may still be there (a.json)" in caplog.text, caplog.text
+
+
+@pytest.mark.parametrize("then", ["cannot be removed", "original was gone", "changed since"])
+def test_a_move_in_whose_lookup_fails_found_under_its_number_is_taken_for_the_new_file(
+    tmp_path: Path, file_ops_mode: bool, then: str
+) -> None:
+    # The rename moving a.json in takes effect but reports a failure (a lost reply), and
+    # nothing tells it then (with descriptors, staging cannot be listed; a.json cannot be
+    # looked up). The rollback finds a.json under the staged file's number: the file this
+    # download moved in, whatever it looks like. It cannot be removed, or is left in place
+    # of an original another download had moved aside first, or has been written into
+    # since: the error says so, not that what is there looked like the new file under
+    # another number, nor that the files were restored.
+    if then == "original was gone":
+        (tmp_path / "a.json").write_bytes(b"old-a")
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat, real_unlink = (
+        _Dir.move,
+        _Dir.listdir,
+        _Dir.lstat,
+        _Dir.unlink,
+    )
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if dst_name == "backup-0" and then == "original was gone":
+            (tmp_path / "a.json").unlink()
+            events.append("original gone")
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, "lost reply")
+
+    def listdir(self: _Dir) -> list[str]:
+        if events[-1:] == ["moved in, reply lost"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events[-1:] in (["moved in, reply lost"], ["not listed"]):
+            events.append("lookup failed")
+            if then == "changed since":
+                with open(tmp_path / "a.json", "ab") as f:
+                    f.write(b" and more")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    def unlink(self: _Dir, name: str) -> None:
+        if name == "a.json" and then == "cannot be removed":
+            events.append("not removed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_unlink(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "unlink", unlink),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == (
+        ["original gone"] * (then == "original was gone")
+        + ["moved in, reply lost"]
+        + ["not listed"] * file_ops_mode
+        + ["lookup failed"]
+        + ["not removed"] * (then == "cannot be removed")
+    )
+    expected = b"new-a and more" if then == "changed since" else b"new-a"
+    assert (tmp_path / "a.json").read_bytes() == expected
+    message = str(raised.value)
+    assert "under other numbers" not in message, message
+    assert "were restored" not in message, message
+    if then == "cannot be removed":
+        assert message.endswith("these new files could not be removed: a.json."), message
+    elif then == "original was gone":
+        assert "in place of originals that were gone" in message, message
+    else:
+        assert "now hold files that do not look like them" in message, message
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+@pytest.mark.parametrize("there", ["the new file", "a directory", "another user's file"])
+def test_a_renumbered_file_whose_staged_copy_could_not_be_looked_up_is_undone(
+    tmp_path: Path, file_ops_mode: bool, there: str
+) -> None:
+    # With descriptors, the staged file cannot be looked up just before it is moved in
+    # (the share hiccups). The rename moving adapter.bin in takes effect, reports a
+    # failure (a lost reply), and gives the file a new number (as sshfs does with a name
+    # it did not see renamed; FAT here): staging, listed afresh, no longer holds it, and
+    # adapter.bin is a regular file owned as staging is, so it is the new file, and
+    # removed. A directory put there instead, or another user's file, is not taken for
+    # it.
+    if not file_ops_mode:
+        pytest.skip("with paths, the move is refused when the staged copy is not found")
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def fat(found: os.stat_result, parent: int, name: str) -> os.stat_result:
+        if not stat.S_ISREG(found.st_mode):
+            return found
+        fields = list(found)
+        fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
+        return _restat(fields, found)
+
+    def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
+        found = real_stat(path, dir_fd=dir_fd, **kwargs)
+        if dir_fd is not None:
+            return fat(found, real_fstat(dir_fd).st_ino, os.fsdecode(path))
+        where = Path(os.fsdecode(path))
+        return fat(found, real_stat(where.parent).st_ino, where.name)
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        where = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return fat(real_fstat(fd), real_stat(where.parent).st_ino, where.name)
+
+    (tmp_path / "config.json").write_bytes(b"old config")
+    urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat, real_move_all = _Dir.move, _Dir.lstat, _download._move_all
+    events: list[str] = []
+    moving = [False]
+
+    def move_all(*args: Any, **kwargs: Any) -> None:
+        moving[0] = True
+        real_move_all(*args, **kwargs)
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if dst_name == "adapter.bin" and there != "the new file":
+            real_move(self, name, self, "elsewhere")
+            if there == "a directory":
+                (tmp_path / "adapter.bin").mkdir()
+            else:
+                (tmp_path / "adapter.bin").write_bytes(b"theirs")
+            events.append(f"moved elsewhere, {there} put there")
+            raise OSError(errno.EIO, "lost reply")
+        real_move(self, name, dst, dst_name)
+        if dst_name == "adapter.bin":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, "lost reply")
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "file-0" and moving[0] and not events:
+            events.append("staged copy not found")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        found = real_lstat(self, name)
+        if name == "adapter.bin" and there == "another user's file" and found is not None:
+            fields = list(found)
+            fields[4] = found.st_uid + 1  # st_uid
+            return _restat(fields, found)
+        return found
+
+    bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(os, "stat", fake_stat),
+        patch.object(os, "fstat", fake_fstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_download, "_move_all", move_all),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    if there != "the new file":
+        assert events == ["staged copy not found", f"moved elsewhere, {there} put there"]
+        if there == "a directory":
+            assert (tmp_path / "adapter.bin").is_dir()
+        else:
+            assert (tmp_path / "adapter.bin").read_bytes() == b"theirs"
+        assert str(raised.value).endswith("Files already there were restored."), raised.value
+        return
+    assert events == ["staged copy not found", "moved in, reply lost"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"config.json": b"old config"}
+    assert str(raised.value).endswith("Files already there were restored."), raised.value
+
+
+@pytest.mark.parametrize(
+    "there", ["another owner's file", "a directory", "the new file, owners squashed"]
+)
+def test_a_move_in_whose_staged_copy_could_not_be_looked_up_goes_by_staging_s_owner(
+    tmp_path: Path, file_ops_mode: bool, there: str
+) -> None:
+    # With descriptors, the staged file cannot be looked up just before it is moved in
+    # (the share hiccups). The rename moving a.json in takes effect and reports a
+    # failure (a lost reply): staging, listed afresh, no longer holds it. What a.json
+    # holds is taken for the new file only if it is a regular file owned as staging is.
+    # Another user's file put there at once is left alone, as is a directory (owned as
+    # staging is) put there instead of the moved file; where the server gives every file
+    # one owner (NFS with root_squash), the new file, given a new number, is owned as
+    # staging is, though not by this process's user, and removed.
+    if not file_ops_mode:
+        pytest.skip("with paths, the move is refused when the staged copy is not found")
+    squashed = there == "the new file, owners squashed"
+    directory = there == "a directory"
+    owner = 65534 if squashed else 4242
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat, real_move_all = _Dir.move, _Dir.lstat, _download._move_all
+    real_fstat = os.fstat
+    events: list[str] = []
+    moving = [False]
+    staging_ids: list[tuple[int, int]] = []
+    theirs = tmp_path.with_name(f"{tmp_path.name}-theirs")
+
+    def owned(found: os.stat_result, *, renumbered: bool = False) -> os.stat_result:
+        fields = list(found)
+        fields[1] += 2**40 * renumbered  # st_ino
+        fields[4] = owner  # st_uid
+        return _restat(fields, found)
+
+    def fstat(fd: int) -> os.stat_result:
+        found = real_fstat(fd)
+        return owned(found) if squashed and (found.st_dev, found.st_ino) in staging_ids else found
+
+    def move_all(*args: Any, **kwargs: Any) -> None:
+        moving[0] = True
+        real_move_all(*args, **kwargs)
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "file-0":
+            assert self._fd is not None
+            staging_ids.append((real_fstat(self._fd).st_dev, real_fstat(self._fd).st_ino))
+            theirs.write_bytes(b"theirs")
+            if directory:
+                real_move(self, name, self, "elsewhere")
+                (tmp_path / "a.json").mkdir()
+                events.append("moved in, reply lost")
+                raise OSError(errno.EIO, "lost reply")
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            if not squashed:
+                os.replace(theirs, tmp_path / "a.json")
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, "lost reply")
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "file-0" and moving[0] and not events and not staging_ids:
+            events.append("staged copy not found")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        found = real_lstat(self, name)
+        if name == "a.json" and "moved in, reply lost" in events and found and not directory:
+            return owned(found, renumbered=squashed)
+        return found
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(os, "fstat", fstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_download, "_move_all", move_all),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+    theirs.unlink(missing_ok=True)
+
+    assert events == ["staged copy not found", "moved in, reply lost"]
+    if directory:
+        assert (tmp_path / "a.json").is_dir(), raised.value
+    else:
+        left = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+        assert left == ({} if squashed else {"a.json": b"theirs"}), raised.value
+    message = str(raised.value)
+    assert "lost reply" in message, message
+    assert message.endswith("Files already there were restored."), message
+
+
+def test_a_told_failed_move_in_keeps_its_error_when_the_lookup_after_it_fails(
+    tmp_path: Path, file_ops_mode: bool
+) -> None:
+    # The rename moving a.json in fails without taking effect (a.json is in use); with
+    # descriptors, staging, listed afresh, still holds the staged file, which tells the
+    # failure apart from one that took effect. Every lookup of a.json after it fails
+    # (the share hiccups): the move's error, not the lookup's, is the one reported, and
+    # a.json, known not to have been moved into, is not named. With paths, nothing tells
+    # the failure apart until the rollback lists staging, which still holds the staged
+    # file: a.json is not named either.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat = _Dir.move, _Dir.lstat
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "file-0":
+            events.append("failed")
+            raise PermissionError(errno.EACCES, "In use by another process")
+        real_move(self, name, dst, dst_name)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, "the share hiccups")
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    message = str(raised.value)
+    assert "In use by another process" in message and "hiccups" not in message, message
+    assert list(tmp_path.iterdir()) == []
+    assert events == ["failed", "lookup failed"] + ["lookup failed"] * (not file_ops_mode)
+    assert message.endswith("Files already there were restored."), message
+
+
+def test_an_unlike_file_put_where_a_move_in_may_have_taken_effect_is_left_alone(
+    tmp_path: Path, file_ops_mode: bool
+) -> None:
+    # The rename moving a.json in takes effect but reports a failure (a lost reply);
+    # with descriptors, staging cannot be listed then, and a.json cannot be looked up
+    # after it. Meanwhile another process puts its own a.json there, unlike the new
+    # file (made before the new file is replaced, so that it cannot get its number).
+    # Staging no longer holds the staged file, but what is there does not look like
+    # it: it is another process's, and left alone.
+    urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
+    events: list[str] = []
+    theirs = tmp_path.with_name(f"{tmp_path.name}-theirs")
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        if name == "file-0":
+            theirs.write_bytes(b"theirs, not alike")
+        real_move(self, name, dst, dst_name)
+        if name == "file-0":
+            events.append("moved in, reply lost")
+            raise OSError(errno.EIO, "lost reply")
+
+    def listdir(self: _Dir) -> list[str]:
+        if events == ["moved in, reply lost"] and _is_staging_name(self.path.name):
+            events.append("not listed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_listdir(self)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "a.json" and events and "lookup failed" not in events:
+            events.append("lookup failed")
+            (tmp_path / "theirs").write_bytes(b"theirs, not alike")
+            os.replace(tmp_path / "theirs", tmp_path / "a.json")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "listdir", listdir),
+        patch.object(_Dir, "lstat", lstat),
+        pytest.raises(WeightsDownloadError) as raised,
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved in, reply lost"] + ["not listed"] * file_ops_mode + ["lookup failed"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"a.json": b"theirs, not alike"}
+    message = str(raised.value)
+    assert "lost reply" in message, message
+    assert message.endswith("Files already there were restored."), message
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_an_interrupt_once_a_renumbered_move_in_is_recorded_names_it_if_not_removed(
+    tmp_path: Path, file_ops_mode: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # FAT gives adapter.bin a new number as it moves in. The download is interrupted
+    # once the move is recorded, before it is done with, and adapter.bin cannot be
+    # looked up then. The rollback finds it, the file this download moved in, but
+    # cannot remove it: the warning says so, not that what is there only looked like
+    # the new file under another number.
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def fat(found: os.stat_result, parent: int, name: str) -> os.stat_result:
+        if not stat.S_ISREG(found.st_mode):
+            return found
+        fields = list(found)
+        fields[1] = zlib.crc32(f"{parent}/{name}".encode()) + 2**40  # st_ino
+        return _restat(fields, found)
+
+    def fake_stat(path: Any, *, dir_fd: int | None = None, **kwargs: Any) -> os.stat_result:
+        found = real_stat(path, dir_fd=dir_fd, **kwargs)
+        if dir_fd is not None:
+            return fat(found, real_fstat(dir_fd).st_ino, os.fsdecode(path))
+        where = Path(os.fsdecode(path))
+        return fat(found, real_stat(where.parent).st_ino, where.name)
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        where = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        return fat(real_fstat(fd), real_stat(where.parent).st_ino, where.name)
+
+    urls = {"adapter.bin": "https://storage/a", "config.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    real_move, real_lstat, real_unlink = _Dir.move, _Dir.lstat, _Dir.unlink
+    real_as_read = _download._as_read
+    events: list[str] = []
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name, dst, dst_name)
+        if dst_name == "adapter.bin":
+            events.append("moved in")
+
+    def as_read(name: str) -> str:
+        if events == ["moved in"] and name == "adapter.bin":
+            events.append("interrupted")
+            raise KeyboardInterrupt
+        return real_as_read(name)
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        if name == "adapter.bin" and events == ["moved in", "interrupted"]:
+            events.append("lookup failed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_lstat(self, name)
+
+    def unlink(self: _Dir, name: str) -> None:
+        if name == "adapter.bin" and events:
+            events.append("not removed")
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        real_unlink(self, name)
+
+    bodies = {"https://storage/a": b"new", "https://storage/b": b"new config"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(os, "stat", fake_stat),
+        patch.object(os, "fstat", fake_fstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "unlink", unlink),
+        patch.object(_download, "_as_read", as_read),
+        caplog.at_level(logging.WARNING, logger=_download.__name__),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    assert events == ["moved in", "interrupted", "lookup failed", "not removed"]
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"adapter.bin": b"new"}
+    assert "these new files could not be removed: adapter.bin" in caplog.text, caplog.text
+    assert "under other numbers" not in caplog.text, caplog.text

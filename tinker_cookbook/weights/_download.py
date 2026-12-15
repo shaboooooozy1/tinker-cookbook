@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import http.client
 import json
@@ -82,6 +83,12 @@ _FD_OPS = (
     and {os.open, os.mkdir, os.rename, os.unlink, os.rmdir, os.stat} <= os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
 )
+# macOS's acl_type_t of the ACLs it keeps, and the flag of an ACL entry that applies only
+# to what is made in the directory (sys/acl.h).
+_ACL_TYPE_EXTENDED = 0x100
+_ACL_ENTRY_ONLY_INHERIT = 1 << 8
+# The flag of a statfs on macOS for a filesystem stored on this machine (sys/mount.h).
+_MNT_LOCAL = 0x1000
 
 
 def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) -> str:
@@ -151,7 +158,24 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     be told apart from your own layout: prefer an *output_dir* only you can write. On a
     filesystem with fixed modes, where the staging directory cannot be made private, the
     download is refused unless everyone who could change it can already rename and
-    replace the entries of *output_dir*.
+    replace the entries of *output_dir*, and enter each directory in it that files go into.
+    So it is on macOS where the entries of an ACL that the staging directory inherits
+    from *output_dir* (which apply whatever its mode) cannot be made inherit-only,
+    applying just to the files made in it, or are left as they are because a server
+    decides access (an SMB share whose ACLs the Mac shows): only modes being compared,
+    each class of other users whose mode bits let them enter *output_dir* must then be
+    let write to it too, and it must not be sticky if anyone but its owner can enter it
+    (as with 0700, 0770 or 0777). Nor are the entries of the ACLs of *output_dir* and
+    the directories in it looked at: a user they let search *output_dir*, but not a
+    directory files go into, can read the originals moved aside from it through the
+    staging directory, as far as each file's own mode (or, on a share, its own ACL) lets
+    them; and one they let search *output_dir* but not replace its entries, whom an entry
+    the staging directory inherits lets change the staging directory, can change the
+    files moved through it into *output_dir*. Where entries of the staging directory's
+    ACL apply on an SMB share (or on a filesystem macOS cannot tell), the owner
+    *output_dir* shows is not counted among those who can search it (the Mac shows the
+    user who mounted the share as the owner unless the server says otherwise), so a user
+    who does own it on the server can read those originals too.
 
     Args:
         tinker_path: Tinker checkpoint path, e.g.
@@ -333,7 +357,8 @@ def _download_external_weights(
             # closed below.
             opened: dict[tuple[str, ...], _Dir] = {}
             staged: list[_Staged] = []
-            # The names in staging of the originals a failed move could not put back.
+            # The names in staging of the originals a failed move could not put back (of
+            # all it moved aside, if undoing it was interrupted).
             kept: list[str] = []
             succeeded = False
             try:
@@ -342,6 +367,9 @@ def _download_external_weights(
                 # there, unless a tracer such as a debugger's runs Python code in
                 # between), so from the moment it exists the cleanup below removes it.
                 staging = root.new_staging_subdir()
+                if _others_can_change(staging):
+                    # Before anything is downloaded into it.
+                    root._check_searchable_below(staging, found_dirs)
                 # In path order, so that files in the same directory are moved together.
                 for i, (name, rel) in enumerate(sorted(destinations.items(), key=lambda d: d[1])):
                     if datetime.now(UTC) >= _as_utc(response.expires) - _RESIGN_MARGIN:
@@ -803,16 +831,143 @@ def _others_can_change(directory: _Dir) -> bool:
     """Whether users other than the owner may add, remove or rename entries in *directory*.
 
     For the staging directory, that is whether making it private did not take effect (a
-    filesystem with fixed modes). Where its mode cannot be read, they are taken to be
-    able to. With paths (Windows, where a directory's mode always allows writing), it is
-    not checked: there the identity checks only narrow races.
+    filesystem with fixed modes, or entries of its ACL on macOS that still apply to it).
+    Where its mode cannot be read, they are taken to be able to. With paths (Windows,
+    where a directory's mode always allows writing), it is not checked: there the
+    identity checks only narrow races.
     """
     if directory._fd is None:
         return False
     try:
-        return bool(os.fstat(directory._fd).st_mode & 0o022)
+        return bool(os.fstat(directory._fd).st_mode & 0o022) or _macos_acl(directory._fd)
     except OSError:
         return True
+
+
+def _macos_libc() -> ctypes.CDLL | None:
+    """The C library, with its ACL functions declared, on macOS; None elsewhere."""
+    if sys.platform != "darwin":
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    acl, out = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    libc.acl_get_fd_np.argtypes, libc.acl_get_fd_np.restype = (ctypes.c_int, ctypes.c_int), acl
+    libc.acl_set_fd_np.argtypes = (ctypes.c_int, acl, ctypes.c_int)
+    libc.acl_get_entry.argtypes = (acl, ctypes.c_int, out)
+    libc.acl_get_flagset_np.argtypes = (acl, out)
+    libc.acl_get_flag_np.argtypes = libc.acl_add_flag_np.argtypes = (acl, ctypes.c_int)
+    libc.acl_set_flagset_np.argtypes = (acl, acl)
+    libc.acl_free.argtypes = (acl,)
+    return libc
+
+
+def _macos_acl(fd: int, *, inherit_only: bool = False) -> bool:
+    """Whether entries of the directory *fd*'s ACL on macOS apply to it (False elsewhere).
+
+    They apply whatever its mode, which chmod changes without them: an entry that a new
+    directory inherits (one that its parent applies only to what is made in it, say)
+    can let others add, rename and remove entries in it though its mode is 0700. With
+    *inherit_only*, those that apply are then made to apply only to what is made in it
+    (those that also inherit to files are still given to the files made there), where
+    the filesystem lets them be (_others_can_change reads them afresh). Not where a
+    server decides access (see _server_decides_access): there the entries can be what
+    lets the current user in, and the ACL the client shows is a translation that it
+    sends back whole. Where the ACL cannot be read (but for a filesystem that keeps
+    none), its entries are taken to apply.
+    """
+    try:
+        libc = _macos_libc()
+        if libc is None:
+            return False
+        acl = libc.acl_get_fd_np(fd, _ACL_TYPE_EXTENDED)
+        if acl is None:
+            # ENOENT: it has none; ENOTSUP: the filesystem keeps none (any its server
+            # applies cannot be seen, as on other systems).
+            return ctypes.get_errno() not in (errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP)
+        try:
+            entry, flags = ctypes.c_void_p(), ctypes.c_void_p()
+            applies = False
+            which = 0  # ACL_FIRST_ENTRY, then ACL_NEXT_ENTRY.
+            while libc.acl_get_entry(acl, which, ctypes.pointer(entry)) == 0:
+                which = -1
+                if libc.acl_get_flagset_np(entry, ctypes.pointer(flags)) != 0:
+                    return True
+                if libc.acl_get_flag_np(flags, _ACL_ENTRY_ONLY_INHERIT) != 1:
+                    applies = True
+                    libc.acl_add_flag_np(flags, _ACL_ENTRY_ONLY_INHERIT)
+                    libc.acl_set_flagset_np(entry, flags)
+            if applies and inherit_only and not _server_decides_access(fd):
+                libc.acl_set_fd_np(fd, acl, _ACL_TYPE_EXTENDED)
+            return applies
+        finally:
+            libc.acl_free(acl)
+    except (OSError, AttributeError):
+        return True
+
+
+class _MacStatFs(ctypes.Structure):
+    """struct statfs on macOS, with 64-bit inode numbers (sys/mount.h)."""
+
+    _fields_ = (
+        ("f_bsize", ctypes.c_uint32),
+        ("f_iosize", ctypes.c_int32),
+        ("f_counts", ctypes.c_uint64 * 5),  # f_blocks, f_bfree, f_bavail, f_files, f_ffree
+        ("f_fsid", ctypes.c_int32 * 2),
+        ("f_owner", ctypes.c_uint32),
+        ("f_type", ctypes.c_uint32),
+        ("f_flags", ctypes.c_uint32),
+        ("f_fssubtype", ctypes.c_uint32),
+        ("f_names", ctypes.c_char * (16 + 1024 + 1024)),  # type, mounted on, mounted from
+        ("f_flags_ext", ctypes.c_uint32),
+        ("f_reserved", ctypes.c_uint32 * 7),
+    )
+
+
+def _server_decides_access(fd: int) -> bool:
+    """Whether a server decides who may access the directory *fd* on macOS: a filesystem
+    not stored on this machine (smbfs, nfs, afpfs, webdav), and any that cannot be told.
+
+    smbfs shows the entries of the share's DACL as ACL entries (leaving out any whose SID
+    it fails to map) and, when the ACL is changed, sends the server a new DACL made from
+    it, so making them inherit-only there can take away the access the current user had
+    through them (an owner keeps only READ_CONTROL and WRITE_DAC), and drop those it left
+    out. False elsewhere.
+    """
+    if sys.platform != "darwin":
+        return False
+    found = _macos_statfs(fd)
+    return found is None or not found.f_flags & _MNT_LOCAL
+
+
+def _owners_made_up(fd: int) -> bool:
+    """Whether the owners and modes shown for the directory *fd* on macOS need not say
+    who may search it where a server decides access by the ACL the client shows: on
+    smbfs, which gives every directory the mount's dir_mode unless the server sends
+    modes, and on any filesystem that cannot be told. Not on nfs or afpfs, which show
+    the modes the server keeps. False elsewhere.
+    """
+    if sys.platform != "darwin":
+        return False
+    found = _macos_statfs(fd)
+    return found is None or found.f_names == b"smbfs"  # f_fstypename, NUL-terminated.
+
+
+def _macos_statfs(fd: int) -> _MacStatFs | None:
+    """The filesystem the descriptor *fd* is on, as fstatfs on macOS tells; None if it
+    cannot be told."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            # On x86_64, fstatfs fills the layout with 32-bit inode numbers.
+            fstatfs = libc["fstatfs$INODE64"]
+        except AttributeError:
+            fstatfs = libc.fstatfs
+        fstatfs.argtypes = (ctypes.c_int, ctypes.POINTER(_MacStatFs))
+        found = _MacStatFs()
+        if fstatfs(fd, ctypes.byref(found)) != 0:
+            return None
+        return found
+    except (OSError, AttributeError):
+        return None
 
 
 def _default_acl(fd: int | None) -> bytes | None:
@@ -906,7 +1061,13 @@ class _Dir:
         if not _FD_OPS:
             return cls(path, None, _identity(path.stat()))
         fd = _open_dir_fd(path, os.O_DIRECTORY, listable=False)
-        return cls(path, fd, _identity(os.fstat(fd)))
+        try:
+            return cls(path, fd, _identity(os.fstat(fd)))
+        except BaseException:
+            # Nothing holds it yet: a filesystem that asks a server for the attributes
+            # again (FUSE, NFS) can fail to give them, or be interrupted while it waits.
+            os.close(fd)
+            raise
 
     def __enter__(self) -> _Dir:
         return self
@@ -928,7 +1089,11 @@ class _Dir:
                 fd = _open_dir_fd(
                     name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self._fd, listable=listable
                 )
-            return _Dir(self.path / name, fd, _identity(os.fstat(fd)))
+            try:
+                return _Dir(self.path / name, fd, _identity(os.fstat(fd)))
+            except BaseException:
+                os.close(fd)  # As in open.
+                raise
         path = self.path / name
         found = path.stat(follow_symlinks=False)
         if _is_link(found) or not stat.S_ISDIR(found.st_mode):
@@ -973,33 +1138,110 @@ class _Dir:
         originals moved aside into it, from any directory the download writes to, and
         the files about to replace them. That is accepted only where they can also
         rename and remove entries in this directory, and so replace its files and the
-        directories that hold them anyway: it is not sticky, and each class of users
-        that may write to the staging directory may write to this one too, unless it
-        may not search this one, and so cannot reach the staging directory. A user is
-        judged by the first class they are in (owner, group, others), so where the two
-        directories have different groups, a user who may write to the staging directory
-        can be in either this one's group or others. Only the mode bits are compared:
-        where a filesystem that keeps modes fixed still applies ACL entries, the group
-        bits are the ACL's mask, and named entries are not taken into account.
+        directories that hold them anyway: each class of users that may write to the
+        staging directory and search this one, and so reach the staging directory, may
+        write to this one too, and this one is not sticky, unless the only such class is
+        its owner, whom the sticky bit does not hold back. A user is judged by the first
+        class they are in (owner, group, others), so where the two directories have
+        different groups, a user who may write to the staging directory can be in either
+        this one's group or others, and where they have different owners, this one's
+        owner can be one of those that staging's group or other bits let write to it (a
+        filesystem that keeps modes fixed can still show each directory's own owner, as
+        bindfs with --chmod-ignore does). Only the mode bits are compared: where a
+        filesystem that keeps modes fixed still applies ACL entries, the group bits are
+        the ACL's mask, and named entries are not taken into account. Where entries of
+        an ACL on macOS still apply to the staging directory (see _macos_acl), a user
+        they let in can be in any class. Who could read those files is checked once the
+        download knows where they go (see _check_searchable_below).
         """
         assert self._fd is not None and staging._fd is not None
         found, staging_found = os.fstat(self._fd), os.fstat(staging._fd)
-        same_group = found.st_gid == staging_found.st_gid
+        acl = _macos_acl(staging._fd)
+        same_group = found.st_gid == staging_found.st_gid and not acl
         # This directory's classes that a user who may write to staging can be in, as
         # write bits, of those that may search it.
         writers = staging_found.st_mode & 0o022 if same_group else 0o022
-        needed = writers & (found.st_mode & 0o011) << 1
-        if not needed or (not found.st_mode & stat.S_ISVTX and found.st_mode & needed == needed):
+        if found.st_uid != staging_found.st_uid:
+            writers |= 0o200
+        needed = writers & (found.st_mode & 0o111) << 1
+        # Those that may rename and remove others' entries in this one.
+        replacers = found.st_mode & (0o200 if found.st_mode & stat.S_ISVTX else 0o222)
+        if not needed & ~replacers:
             return
         raise WeightsDownloadError(
             f"Cannot stage the download in {self.path}: the filesystem does not let the "
             f"staging directory {staging.path} be made private (it stays "
-            f"{stat.S_IMODE(staging_found.st_mode):04o}, group {staging_found.st_gid}), so "
-            f"others who can reach it could change the files moved through it, which "
-            f"{self.path} ({stat.S_IMODE(found.st_mode):04o}, group {found.st_gid}) does not "
-            "let them replace. Choose an output directory that only you can enter, or one "
-            "on a filesystem that keeps the modes it is given."
+            f"{stat.S_IMODE(staging_found.st_mode):04o}, owner {staging_found.st_uid}, group "
+            f"{staging_found.st_gid}{', and entries of its ACL still apply to it' if acl else ''}"
+            "), so others who can reach it could change the files moved through it, which "
+            f"{self.path} ({stat.S_IMODE(found.st_mode):04o}, owner {found.st_uid}, group "
+            f"{found.st_gid}) does not let them replace. Choose an output directory that only "
+            "you can enter, or one on a filesystem that keeps the modes "
+            f"{'and ACLs ' if acl else ''}it is given."
         )
+
+    def _check_searchable_below(
+        self, staging: _Dir, dirs: dict[tuple[str, ...], tuple[int, int]]
+    ) -> None:
+        """Refuse *staging*, which others can change, unless whoever can reach it can also
+        search *dirs*: the directories under this one that files go into and those on the
+        way to them, each with the (st_dev, st_ino) it was found with.
+
+        Whoever can search the staging directory, and this one, which holds it, can read
+        what is moved through it as far as each file's own mode lets them: the originals
+        moved aside from those directories and the files downloaded for them, also where
+        they cannot search one of them (a private subdirectory of a shared output
+        directory), and so could not read them there. Users are judged by class as in
+        _check_as_open_as, also as to an ACL on macOS: the staging directory's, not this
+        one's or those of the directories below it (an NFSv4 mount with ACLs shows the
+        entries the server derives from each mode as an ACL of every directory). The
+        directories the download makes are not checked: they get the mode the umask
+        gives, as the files moved into them do.
+        """
+        assert self._fd is not None and staging._fd is not None
+        found, staging_found = os.fstat(self._fd), os.fstat(staging._fd)
+        acl = _macos_acl(staging._fd)
+        # Where a server decides access by the ACL the client shows (smbfs), the owners
+        # and modes shown need not say who may search a directory (smbfs gives every one
+        # the mount's dir_mode unless the server sends modes), so the output dir's owner
+        # is not taken to be one more user who can reach the staging directory. Where
+        # they are the server's (nfs, afpfs), it is, as on a local disk.
+        owners_known = not (acl and _owners_made_up(staging._fd))
+        for rel, identity in sorted(dirs.items()):
+            path = self.path.joinpath(*rel)
+            below = self.lstat(os.path.join(*rel))
+            if below is None or _identity(below) != identity:
+                raise OSError(
+                    f"{path} was renamed or replaced while the download ran "
+                    "(or the filesystem renumbered it; try again)"
+                )
+            # The classes of *below* that a user who may search both the staging directory
+            # and this one can be in, as search bits.
+            reach = 0o011
+            for other, let_in in ((found, False), (staging_found, acl)):
+                searchers = other.st_mode & 0o011
+                if (other.st_gid != below.st_gid and searchers) or let_in:
+                    searchers = 0o011
+                if (
+                    owners_known
+                    and other is found
+                    and found.st_uid not in (staging_found.st_uid, below.st_uid)
+                    and found.st_mode & 0o100
+                ):
+                    # Its owner (as in _check_as_open_as) is in a class of *below* not
+                    # known here.
+                    searchers = 0o011
+                reach &= searchers
+            if below.st_mode & reach != reach:
+                raise WeightsDownloadError(
+                    f"Cannot stage the download in {self.path}: the filesystem does not let "
+                    f"the staging directory {staging.path} be made private (it stays "
+                    f"{stat.S_IMODE(staging_found.st_mode):04o}, group {staging_found.st_gid}), "
+                    "so others who can reach it could read the files moved through it from "
+                    f"{path} ({stat.S_IMODE(below.st_mode):04o}, group {below.st_gid}), which "
+                    "they cannot enter. Choose an output directory that only you can enter, "
+                    "or one on a filesystem that keeps the modes it is given."
+                )
 
     def is_new_in(self, parent: _Dir, owner: int | None = None) -> bool:
         """Whether this directory, opened by name in *parent*, can be one just made there.
@@ -1046,7 +1288,14 @@ class _Dir:
         (see create_file), and if the current user may not, the directory is refused.
         The mode change may not take effect where a filesystem has fixed modes; it is
         undone if the directory turns out not to be the new one, except for a setgid
-        bit that the system cleared because the current user is not in its group.
+        bit that the system cleared because the current user is not in its group. Once
+        it is found to be the new one, entries of its ACL on macOS that apply to it are
+        made inherit-only (see _macos_acl), and it must still be empty: until then,
+        others they let in could add entries. Where the filesystem does not let them be
+        made so, or a server decides access, others are judged by _check_as_open_as.
+        On smbfs, the mode change also sends the server a DACL made from the ACL the
+        client shows, without the entries it could not map (see _server_decides_access):
+        only for this directory, whose entries the files staged in it get.
         """
         assert self._fd is not None and parent._fd is not None
         mode = stat.S_IMODE(os.fstat(self._fd).st_mode)
@@ -1105,6 +1354,13 @@ class _Dir:
                         ok = created.st_uid == os.fstat(self._fd).st_uid
                         if ok:
                             self._group = given
+                        if ok and _macos_acl(self._fd, inherit_only=True):
+                            ok = not self.listdir()
+                            message = (
+                                f"Others added entries to the staging directory {self.path} "
+                                "before the ACL entries it inherited, which let them, could "
+                                "be made to apply only to the files made in it."
+                            )
                     else:
                         message = (
                             f"Files created in the staging directory {self.path} do not get "
@@ -1135,8 +1391,9 @@ class _Dir:
         symlinks moved aside, and the manifest, last), then the directory itself:
         nothing is deleted recursively. If *keep_backups* and it holds files moved
         aside (listed, or found under one of the names *backups*, those of the files a
-        failed move could not put back: an SMB server can leave a file out of its
-        listings), nothing is deleted.
+        failed move could not put back, or of all it moved aside if undoing it was
+        interrupted: an SMB server can leave a file out of its listings), nothing is
+        deleted.
         With directory descriptors, the files are deleted through the staging
         directory's own; with paths, nothing is deleted if another directory has taken
         its name.
@@ -1525,8 +1782,25 @@ class _Placement:
     # Whether the new file was moved to the destination, and its (st_dev, st_ino) there.
     moved_in: bool = False
     installed: tuple[int, int] | None = None
+    # Whether the new file may have been moved there though nothing could tell: an
+    # entry there looks like it under another number, and staging could not be listed,
+    # or the destination could not be looked up after the move (see _move_all).
+    maybe_moved_in: bool = False
+    # Whether, besides, the destination could not be looked up then, nor by the rollback:
+    # nothing was seen there (see _describe).
+    unseen: bool = False
+    # The staged file's name in staging, which the rollback lists to tell whether a move
+    # in that was not told apart took effect (see _roll_back).
+    staged_name: str = ""
     # Whether the rollback left the new file in place on purpose (see _roll_back).
     left_in_place: bool = False
+    # Whether the file now at the destination, where the new one was moved, does not
+    # look like it, and was left alone (see _roll_back).
+    changed: bool = False
+    # Whether moving the original aside, or back, may have taken effect or not: it was
+    # interrupted, or reported a failure that could not be told apart from one that took
+    # effect (see _move_all and _roll_back).
+    unsure: bool = False
     # The staged file's (st_dev, st_ino) just before it was moved in, and what it was
     # found to be then, if it could be looked up (see _is_new_file).
     identity: tuple[int, int] | None = None
@@ -1536,13 +1810,17 @@ class _Placement:
 def _is_new_file(placement: _Placement, found: os.stat_result | None) -> bool:
     """Whether *found*, at *placement*'s destination, looks like the file moved there.
 
-    It does if it has the staged file's type, size and modification time. Its identity
-    does not tell: a file's can change as it moves to another directory (FAT on
-    Windows), and a file made once the new one is removed can be given the one the new
-    file had. Only where the staged file could not be looked up is its identity
-    compared. Another process can put its own file there at any time, also between the
-    move and the lookup after it, or change the new file; one that differs is not taken
-    for the new file, and so is neither removed nor replaced by the rollback.
+    It does if it has the staged file's type, size and modification time, as they were
+    just before the move (or just after it, where the staged file could not be looked
+    up before). Its identity does not tell: a file's can change as it moves to another
+    directory (FAT on Windows), and a file made once the new one is removed can be
+    given the one the new file had. Only where the staged file could be looked up
+    neither before nor after the move is its identity compared. Another process can
+    put its own file there at any time, also between the move and the lookup after it,
+    or change the new file; one that differs when the rollback looks it up is not taken
+    for the new file, and so is neither removed nor replaced. One put there after that
+    lookup still can be: nothing removes or replaces a file only if it is still the one
+    that was looked up.
     """
     if found is None:
         return False
@@ -1553,6 +1831,16 @@ def _is_new_file(placement: _Placement, found: os.stat_result | None) -> bool:
         stat.S_IFMT(found.st_mode) == stat.S_IFMT(staged.st_mode)
         and found.st_size == staged.st_size
         and found.st_mtime_ns == staged.st_mtime_ns
+    )
+
+
+def _looks_alike(found: os.stat_result | None, other: os.stat_result) -> bool:
+    """Whether *found* has *other*'s type, size and modification time."""
+    return (
+        found is not None
+        and stat.S_IFMT(found.st_mode) == stat.S_IFMT(other.st_mode)
+        and found.st_size == other.st_size
+        and found.st_mtime_ns == other.st_mtime_ns
     )
 
 
@@ -1710,39 +1998,89 @@ def _move_all(
                             else "; try again"
                         )
                     )
-                placement = _Placement(file.rel, file.existed)
+                placement = _Placement(file.rel, file.existed, staged_name=file.name)
                 placements.append(placement)
-                moved_aside = rename_failed = False
+                moved_aside = told = maybe_aside = looked = False
                 try:
                     parent.move(name, staging, file.backup)
                     moved_aside = True
                 except OSError as e:
-                    rename_failed = True
-                    if staging._fd is not None and found is not None and e.errno != errno.EXDEV:
+                    if (
+                        staging._fd is not None
+                        and e.errno != errno.EXDEV
+                        and (found is not None or not shared)
+                    ):
                         # A network filesystem can report a failure for a rename that
                         # took effect, but not EXDEV, which says that the original is on
                         # another filesystem than staging. An entry of the original's
                         # type under the backup name is the original, even if it was
                         # given a new inode number (sshfs numbers a name it did not see
                         # renamed afresh): only this download adds entries to staging,
-                        # or where others can, theirs have another owner. If it cannot be
-                        # looked up, the failure is taken at its word, as it is with
-                        # paths (Windows), where a name in staging may not be this one's.
+                        # or where others can, theirs have another owner. Where nothing
+                        # was found there, another process can have made an entry since,
+                        # which the rename moved: in private staging, any entry under the
+                        # backup name is that one, also after ENOENT (which a retried
+                        # rename gives), at the cost of a lookup for each new file. Where
+                        # others can add entries, nothing tells theirs from it, and the
+                        # failure is taken at its word, as it is if the entry cannot be
+                        # looked up, and with paths (Windows), where a name in staging
+                        # may not be this one's.
                         with contextlib.suppress(OSError):
                             aside = staging.lstat(file.backup)
-                            moved_aside = (
-                                aside is not None
-                                and stat.S_IFMT(aside.st_mode) == stat.S_IFMT(found.st_mode)
-                                and (not shared or aside.st_uid == found.st_uid)
+                            told = True
+                            moved_aside = aside is not None and (
+                                found is None
+                                or (
+                                    stat.S_IFMT(aside.st_mode) == stat.S_IFMT(found.st_mode)
+                                    and (not shared or aside.st_uid == found.st_uid)
+                                )
                             )
+                    if not told and found is not None and e.errno != errno.EXDEV:
+                        # Not told from staging (with paths, or the lookup there failed):
+                        # once the name no longer finds the original, the rename may have
+                        # taken effect. After a failure that stops the move, the rollback
+                        # looks for the original in staging, and says it could not tell
+                        # where it is if it is not there; after ENOENT the download goes
+                        # on, and only an entry there with the original's type, size and
+                        # modification time, which a rename keeps, is taken for it, or any
+                        # if staging cannot be looked in. A name that cannot be looked up
+                        # (the share still down) is taken not to.
+                        try:
+                            now = parent.lstat(name)
+                        except OSError:
+                            now = None
+                        if _identity(now) != _identity(found):
+                            try:
+                                maybe_aside = not isinstance(e, FileNotFoundError) or (
+                                    _looks_alike(staging.lstat(file.backup), found)
+                                )
+                            except OSError:
+                                maybe_aside = True
+                    # Told as far as it can be; interrupted before, it is looked for below.
+                    looked = True
                     if not isinstance(e, FileNotFoundError):
                         raise
                     # Nothing there to keep (or staging is gone, and the move below fails).
                 finally:
                     # Once the rename has returned, the original is in staging. When
-                    # interrupted around it, it is if staging holds it, or cannot say.
-                    if moved_aside or (not rename_failed and _exists(staging, file.backup)):
-                        placement.backup = file.backup
+                    # interrupted around it, or as its failure was being told apart, it
+                    # is if staging holds it, or cannot say (also when interrupted again
+                    # as it looks). Where there was none, only an entry found there is
+                    # taken for one made since, which the rename moved.
+                    try:
+                        if not (moved_aside or maybe_aside or looked):
+                            if found is not None:
+                                maybe_aside = _exists(staging, file.backup)
+                            else:
+                                with contextlib.suppress(OSError):
+                                    maybe_aside = staging.lstat(file.backup) is not None
+                    except BaseException:
+                        maybe_aside = found is not None
+                        raise
+                    finally:
+                        if moved_aside or maybe_aside:
+                            placement.backup = file.backup
+                            placement.unsure = not moved_aside
                 moved = staging.lstat(file.backup) if moved_aside else None
                 if moved is not None and stat.S_ISDIR(moved.st_mode):
                     # A directory took the file's place after the check above; rolling
@@ -1779,38 +2117,95 @@ def _move_all(
                         file.identity = _identity(staged_now) or file.identity
                     placement.staged = staged_now
                 placement.identity = file.identity
+                # Whether a failure the move reported was told apart from one that took
+                # effect.
+                settled = returned = False
                 try:
                     staging.move(file.name, parent, name)
                     placement.moved_in = True
                     own.add(_as_read(name))
                     moved_to[file.rel[:-1]] = own
+                    returned = True
                 except OSError:
                     # As when the original was moved aside, the rename may have taken
                     # effect though it reported a failure, and the file have been given
                     # a new number. It did if staging, listed afresh, no longer holds
                     # the staged file and the destination holds an entry of its type and
-                    # owner. With paths, the failure is taken at its word.
-                    if staged_now is not None:
+                    # owner (where it could not be looked up before the move, those of
+                    # every staged file: a regular file, owned as staging is). With
+                    # paths, the lookup below tells.
+                    if staging._fd is not None:
                         with contextlib.suppress(OSError):
                             if not _still_staged(staging, file.name):
                                 now = parent.lstat(name)
+                                kind, owner = (
+                                    (stat.S_IFMT(staged_now.st_mode), staged_now.st_uid)
+                                    if staged_now is not None
+                                    else (stat.S_IFREG, os.fstat(staging._fd).st_uid)
+                                )
                                 placement.moved_in = (
                                     now is not None
-                                    and stat.S_IFMT(now.st_mode) == stat.S_IFMT(staged_now.st_mode)
-                                    and now.st_uid == staged_now.st_uid
+                                    and stat.S_IFMT(now.st_mode) == kind
+                                    and now.st_uid == owner
                                 )
+                            settled = True
                     raise
                 finally:
                     # Once the rename has taken effect, or when interrupted around it if
-                    # it is the same file, the file there is the new one, but only if it
-                    # still looks like it: another process may have put its own there
-                    # since (see _is_new_file). A file's identity can change as it moves
-                    # to another directory (FAT on Windows), so it is not compared once
-                    # the rename has taken effect.
-                    there = parent.lstat(name)
+                    # it is the same file, the entry there is taken as the one moved in,
+                    # even if it no longer looks like it: the rollback undoes it only if
+                    # it is still that entry and looks like the new file (see
+                    # _is_new_file), so one another process put there since is left
+                    # alone, as is any it puts there later. A file's identity can change
+                    # as it moves to another directory (FAT on Windows), so it is not
+                    # compared once the rename has taken effect.
+                    try:
+                        there = parent.lstat(name)
+                    except BaseException as e:
+                        if returned:
+                            raise
+                        # Interrupted around the move (also once it has recorded it), or
+                        # its failure reported: an error here must not replace that one.
+                        # Where the failure was not told apart from one that took
+                        # effect, nor can it be now, so the rollback looks again (see
+                        # _roll_back): once the move is recorded, it undoes it if what
+                        # is there looks like the new file; before, only if that is the
+                        # staged file, under its number or, if staging no longer holds
+                        # it, another (as below). An interrupt here replaces it, as the
+                        # rollback runs all the same.
+                        if not (placement.moved_in or settled):
+                            placement.maybe_moved_in = placement.unseen = True
+                        if not isinstance(e, OSError):
+                            raise
+                        there = None
                     same = placement.moved_in or _identity(there) == file.identity
-                    if same and _is_new_file(placement, there):
+                    if not same and not settled and _is_new_file(placement, there):
+                        # Interrupted around the move, or its failure not told apart,
+                        # and an entry there that looks like the new file under another
+                        # number: the staged file, given a new one as it moved to another
+                        # directory (FAT on Windows), if staging no longer holds it. If
+                        # staging cannot be listed (or the download is interrupted again
+                        # as it is), that cannot be told; and elsewhere than on such a
+                        # filesystem, an entry under another number is not the one moved
+                        # but another process's (another download of the checkpoint that
+                        # does not take turns with this one, say). It is not taken for
+                        # the new file here: the rollback lists staging again, and if it
+                        # still cannot, leaves it alone, but names it (see _roll_back).
+                        try:
+                            same = not _still_staged(staging, file.name)
+                        except BaseException as e:
+                            placement.maybe_moved_in = True
+                            if not isinstance(e, OSError):
+                                raise
+                    # The staged file found there: the rename has taken effect.
+                    placement.moved_in = same
+                    if same:
                         placement.installed = _identity(there)
+                        if placement.staged is None and (settled or _is_new_file(placement, there)):
+                            # Known by its number alone so far, or, renumbered as it
+                            # moved, by staging no longer holding it: also by how it
+                            # looks now, in case another process writes into it in place.
+                            placement.staged = there
             if root._fd is None:
                 # With paths, a directory renamed as the last of its files moved in (after
                 # tree.get checked it) can have them split between it and another put in
@@ -1825,9 +2220,28 @@ def _move_all(
             # does, and rely on the files this one has moved in (see _roll_back). Not
             # one this download moved or made for another name of the checkpoint.
             others = isinstance(e, FileExistsError) and not isinstance(e, _NamesCollide)
-            failed = _roll_back(tree, staging, placements, others)
-            kept.extend(p.backup for p in failed if p.backup is not None)
-            unrestored = _describe(staging, failed)
+            # Until the rollback has returned, every original moved aside may still be in
+            # staging, which need not list it (see _Dir.remove_staging): an interrupt
+            # while it runs keeps them all.
+            kept.extend(p.backup for p in placements if p.backup is not None)
+            try:
+                failed = _roll_back(tree, staging, placements, others)
+                kept[:] = [p.backup for p in failed if p.backup is not None]
+                unrestored = _describe(staging, failed)
+            except BaseException:
+                moved = ["/".join(p.rel) for p in placements if p.moved_in or p.maybe_moved_in]
+                aside = [f"{'/'.join(p.rel)} as {p.backup}" for p in placements if p.backup]
+                logger.warning(
+                    "Interrupted while undoing the move into %s: the new files moved in "
+                    "may still be there (%s), and the originals moved aside, unless already "
+                    "put back, are kept in %s (%s there lists them): %s.",
+                    root.path,
+                    ", ".join(moved) or "none",
+                    staging.path,
+                    _MANIFEST,
+                    ", ".join(aside) or "none",
+                )
+                raise
             interrupted = not isinstance(e, OSError)
             try:
                 # Last, so that an interrupt here still leaves the originals in kept.
@@ -1869,26 +2283,52 @@ def _roll_back(
     """
     failed: list[_Placement] = []
     for placement in reversed(placements):
-        if placement.backup is None and placement.installed is None and not placement.moved_in:
+        if (
+            placement.backup is None
+            and placement.installed is None
+            and not (placement.moved_in or placement.maybe_moved_in)
+        ):
             # Nothing was changed there, even if its directory can no longer be reached.
             continue
         name = placement.rel[-1]
         try:
             parent = tree.get(placement.rel[:-1])
             found = parent.lstat(name)
+            placement.unseen = False
             there = _identity(found)
+            if placement.maybe_moved_in and there is not None and there == placement.identity:
+                # The staged file, under its number: the move in took effect.
+                placement.moved_in, placement.maybe_moved_in = True, False
             if placement.moved_in and placement.installed is None:
-                # Interrupted before its identity was taken: the file there is the new
-                # one, as it is once the move has taken effect, if it looks like it.
+                # Its identity was not taken (interrupted before the lookup after the
+                # move, or that lookup failed or found nothing): the file there is the
+                # new one, as it is once the move has taken effect, if it looks like it.
                 placement.installed = there
-            # Not one another process has put there since (see _is_new_file).
+            # Not one another process has put there since (see _is_new_file): the entry
+            # found there just after the move, or the staged file itself (which another
+            # download of the checkpoint may have moved aside and back since), if it
+            # still looks like the new file.
             ours = (
-                placement.installed is not None
-                and there == placement.installed
+                there is not None
+                and there in (placement.installed, placement.identity)
                 and _is_new_file(placement, found)
             )
+            if placement.maybe_moved_in and not ours and _is_new_file(placement, found):
+                # Whether the move in took effect was not told (see _move_all), and what
+                # is there looks like the new file under another number: the staged
+                # file, renumbered as it moved (FAT), if staging, listed afresh, no
+                # longer holds it; another process's if it does. If staging cannot be
+                # listed, it is left alone, and named (see _describe). Where the move did
+                # take effect, a file alike that another process has put there since in
+                # place of the new one (another download of the checkpoint that does not
+                # take turns with this one, having moved the new one aside) is not told
+                # apart from it, and is removed, or replaced by the original.
+                with contextlib.suppress(OSError):
+                    ours = not _still_staged(staging, placement.staged_name)
+                    placement.moved_in, placement.maybe_moved_in = ours, False
             if placement.backup is not None:
-                if staging.lstat(placement.backup) is None:
+                aside = staging.lstat(placement.backup)
+                if aside is None:
                     failed.append(placement)  # Something else removed it from staging.
                 elif others:
                     # Another process moving files in may have moved one there after the
@@ -1904,12 +2344,27 @@ def _roll_back(
                     try:
                         staging.move(placement.backup, parent, name)
                     except OSError:
+                        placement.unsure = True
                         # As when it was moved aside, the rename may have taken effect
                         # though it reported a failure. With a descriptor, it did if
                         # staging, listed afresh (a cached lookup can still show the
-                        # name), no longer holds the original. With paths, another
-                        # directory may have taken staging's name.
+                        # name), no longer holds the original, and the destination holds
+                        # an entry of its type, size and modification time, which a
+                        # rename keeps: a listing can leave out an original that is
+                        # still there (an SMB server set to hide unwriteable files leaves
+                        # out one the user cannot write, such as a teammate's). Where the
+                        # new file found there has all three too (written within one
+                        # tick of a coarse clock), the entry must also be another one;
+                        # elsewhere it need not be (sshfs keeps the number it gave a
+                        # name when a rename it saw fail took effect). With paths,
+                        # another directory may have taken staging's name.
                         if staging._fd is None or _still_staged(staging, placement.backup):
+                            raise
+                        back = parent.lstat(name)
+                        if not (
+                            _looks_alike(back, aside)
+                            and (_identity(back) != there or not _looks_alike(found, aside))
+                        ):
                             raise
                 else:
                     failed.append(placement)
@@ -1922,9 +2377,33 @@ def _roll_back(
                 placement.left_in_place = True
                 failed.append(placement)
             elif ours:
-                with contextlib.suppress(FileNotFoundError):
+                try:
                     parent.unlink(name)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # A network filesystem can report a failure for a removal that took
+                    # effect: it did if the name no longer finds the new file.
+                    if _identity(parent.lstat(name)) == there:
+                        raise
+            elif found is not None and placement.moved_in:
+                # The new file was moved there, but what is there now does not look like
+                # it: changed or replaced since, by another process or the filesystem.
+                # It is left alone, and said so.
+                placement.changed = True
+                failed.append(placement)
+            elif placement.maybe_moved_in and _is_new_file(placement, found):
+                # It may be the new file, or another process's that looks like it: it
+                # is left alone, and said so.
+                failed.append(placement)
         except OSError:
+            if placement.unseen and placement.backup is None:
+                # Whether the move in took effect was not told, and the destination
+                # cannot be looked up: it did not if staging, listed afresh, still holds
+                # the staged file, and then nothing was changed there.
+                with contextlib.suppress(OSError):
+                    if _still_staged(staging, placement.staged_name):
+                        continue
             failed.append(placement)
     return failed
 
@@ -1933,18 +2412,39 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
     """Say where the files of placements that could not be undone are; empty if none."""
     kept: list[str] = []
     lost: list[str] = []
+    unsure: list[str] = []
+    unknown: list[str] = []
     left: list[str] = []
     replaced: list[str] = []
     added: list[str] = []
     swapped: list[str] = []
+    changed: list[str] = []
+    alike: list[str] = []
+    unseen: list[str] = []
     for p in failed:
         path = "/".join(p.rel)
         if p.backup is None:
-            if not p.left_in_place:
+            if p.changed:
+                changed.append(path)
+            elif p.maybe_moved_in:
+                (unseen if p.unseen else alike).append(path)
+            elif not p.left_in_place:
                 left.append(path)
             else:
                 (replaced if p.existed else added).append(path)
-        elif not _exists(staging, p.backup):
+            continue
+        try:
+            aside: bool | None = staging.lstat(p.backup) is not None
+        except OSError:
+            aside = None  # Unknown; not claimed gone.
+        if p.unsure and not aside:
+            # Where the move may not have taken effect, or the move back may have, an
+            # original that cannot be looked up in staging is not said to be kept there.
+            if aside is False:
+                unsure.append(path)
+            else:
+                unknown.append(f"{path} as {p.backup}")
+        elif aside is False:
             lost.append(path)
         elif p.left_in_place:
             swapped.append(f"{path} as {p.backup}")
@@ -1961,8 +2461,43 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
             f"the originals of {', '.join(lost)} were moved aside into {staging.path} "
             "and then removed from it by another process"
         )
+    if unsure:
+        notes.append(
+            f"the originals of {', '.join(unsure)} are not in {staging.path}, but whether "
+            "they were moved there, or back, could not be told (the move was interrupted "
+            "or reported a failure that may have taken effect): check what their "
+            "destinations hold"
+        )
+    if unknown:
+        notes.append(
+            f"these originals may be kept in {staging.path} ({_MANIFEST} there lists them), "
+            "or be at their destinations: whether they were moved there, or back, could not "
+            "be told (the move was interrupted or reported a failure that may have taken "
+            f"effect, and {staging.path} could not be looked in): {', '.join(unknown)}; "
+            "check both"
+        )
     if left:
         notes.append(f"these new files could not be removed: {', '.join(left)}")
+    if changed:
+        notes.append(
+            "these destinations, where new files were moved, now hold files that do not "
+            "look like them (changed or replaced since, by another process or the "
+            f"filesystem), left as they are: {', '.join(changed)}"
+        )
+    if alike:
+        notes.append(
+            "these destinations may hold the new files, left as they are: what was found "
+            "there looked like them under other numbers (as FAT gives a file that moves), "
+            "and whether it was this download's or another process's could not be told "
+            f"({staging.path} could not be listed after a move that was interrupted or "
+            f"reported a failure): {', '.join(alike)}"
+        )
+    if unseen:
+        notes.append(
+            "these destinations may hold the new files, left as they are: whether the "
+            "move into them took effect could not be told (it was interrupted or reported "
+            f"a failure, and they could not be looked up): {', '.join(unseen)}"
+        )
     if replaced:
         notes.append(
             "these new files were left in place of originals that were gone when they "
