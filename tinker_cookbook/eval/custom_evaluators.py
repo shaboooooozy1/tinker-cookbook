@@ -59,7 +59,7 @@ class CustomEvaluator(SamplingClientEvaluator):
                 [renderers.Message(role="user", content=datum["input"])]
             )
             # Generate response
-            r: types.SampleResponse = await sampling_client.sample_async(
+            r: types.SampleResponse = await sampling_client.sample(
                 prompt=model_input, num_samples=1, sampling_params=sampling_params
             )
             tokens: list[int] = r.sequences[0].tokens
@@ -68,7 +68,7 @@ class CustomEvaluator(SamplingClientEvaluator):
             if self.grader_fn(content, datum["output"]):
                 num_correct += 1
 
-        metrics["accuracy"] = num_correct / num_examples
+        metrics["accuracy"] = num_correct / num_examples if num_examples > 0 else 0.0
         return metrics
 
 
@@ -83,22 +83,18 @@ def grader_fn(response: str, target: str) -> bool:
     return target.lower() in response.lower()
 
 
-evaluator = CustomEvaluator(
-    dataset=QA_DATASET,
-    grader_fn=grader_fn,
-    renderer_name="llama3",
-    model_name="meta-llama/Llama-3.1-8B-Instruct",
-)
-
-service_client = tinker.ServiceClient()
-sampling_client = service_client.create_sampling_client(
-    base_model="meta-llama/Llama-3.1-8B-Instruct"
-)
-
-
 async def main():
+    evaluator = CustomEvaluator(
+        dataset=QA_DATASET,
+        grader_fn=grader_fn,
+        renderer_name="qwen3_5_disable_thinking",
+        model_name="Qwen/Qwen3.5-9B",
+    )
+    service_client = tinker.ServiceClient()
+    sampling_client = service_client.create_sampling_client(base_model="Qwen/Qwen3.5-9B").result()
     result = await evaluator(sampling_client)
     print(result)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

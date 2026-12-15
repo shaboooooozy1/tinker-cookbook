@@ -9,7 +9,13 @@ from tinker import ModelInput
 from tinker_cookbook.completers import (
     StopCondition,
 )
-from tinker_cookbook.renderers import Message, Renderer, ensure_text, get_renderer
+from tinker_cookbook.renderers import (
+    Message,
+    Renderer,
+    ensure_text,
+    get_renderer,
+    get_text_content,
+)
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -72,11 +78,11 @@ class GuessNumberEnv(Env):
     async def step(self, action: Action, *, extra: ActionExtra | None = None) -> StepResult:
         # step 1: parse the action tokens into a message
         # this step is specific to our library, but usually templated, so you can just copy it.
-        (action_message, _parse_success) = self.renderer.parse_response(action)
+        (action_message, _termination) = self.renderer.parse_response(action)
 
         # step 2: based on the string answer, we compute the reward and the user turn.
         # This part is NOT templated, so you need to implement it. But it is plain python without using special libraries.
-        action_content = ensure_text(action_message["content"])
+        action_content = get_text_content(action_message)
         user_turn, reward = self._get_user_turn(action_content)
 
         # step 3: update the conversation history

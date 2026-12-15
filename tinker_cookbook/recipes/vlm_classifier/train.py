@@ -36,8 +36,8 @@ class ExperimentConfig:
 
     dataset: str = "caltech101"
 
-    renderer_name: str = "qwen3_vl"
-    model_name: str = "Qwen/Qwen3-VL-235B-A22B-Instruct"
+    renderer_name: str = "qwen3_5_disable_thinking"
+    model_name: str = "Qwen/Qwen3.5-397B-A17B"
 
     # Infrastructure parameters
     base_url: str | None = None
@@ -59,6 +59,9 @@ class ExperimentConfig:
     # Logging parameters
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name, or the
+    # generated experiment name when wandb_name is unset.
+    session_name: str | None = None
 
     train_on_what: TrainOnWhat = TrainOnWhat.LAST_ASSISTANT_MESSAGE
 
@@ -135,6 +138,7 @@ def run_experiment(experiment_config: ExperimentConfig):
     config = train.Config(
         log_path=experiment_path,
         model_name=experiment_config.model_name,
+        recipe_name="recipe_vlm_classifier",
         renderer_name=experiment_config.renderer_name,
         load_checkpoint_path=experiment_config.load_checkpoint_path,
         dataset_builder=dataset_builder,
@@ -146,6 +150,9 @@ def run_experiment(experiment_config: ExperimentConfig):
         base_url=experiment_config.base_url,
         wandb_project=experiment_config.wandb_project,
         wandb_name=experiment_config.wandb_name or experiment_name,
+        session_name=experiment_config.session_name
+        or experiment_config.wandb_name
+        or experiment_name,
         lora_rank=experiment_config.lora_rank,
         save_every=experiment_config.save_every,
         eval_every=experiment_config.eval_every,

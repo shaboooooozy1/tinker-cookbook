@@ -30,34 +30,62 @@ We provide two libraries for the broader community to customize their language m
    uv pip install 'tinker-cookbook @ git+https://github.com/thinking-machines-lab/tinker-cookbook.git@nightly'
    ```
 
+## Using Inkling models
+
+Inkling is Thinking Machines Lab's model family tailored for Tinker:
+general-purpose models that can code, reason, and call tools. Inkling is also
+natively multimodal. Every Inkling model shares the same rendering path and
+reasoning-effort interface. Tinker Cookbook supports sampling and post-training
+every Inkling model through the standalone `tml-renderers` library, included in
+the default installation together with the required `torch>=2.10`.
+
+Pass one of `thinkingmachines/Inkling-2-Small`,
+`thinkingmachines/Inkling-2-Mini`, `thinkingmachines/Inkling`, or
+`thinkingmachines/Inkling-Small` as `model_name=` anywhere the cookbook accepts
+a model name. The appropriate renderer and tokenizer are selected automatically
+for each of these models, including the `:peft:` long-context variants. The
+tokenizer depends on the model, so always get it from the model name.
+
+All Inkling models support [controllable reasoning effort](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/thinking-effort/)
+and multimodal [image](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/images/)
+inputs. Inkling and Inkling-Small also accept
+[audio](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/audio/) inputs.
+See the [Inkling documentation](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/)
+for setup and usage details, and
+[Models & Pricing](https://tinker-docs.thinkingmachines.ai/tinker/models/) for
+per-model context lengths and pricing.
+
 ## Tinker
 
-Refer to the [docs](https://tinker-docs.thinkingmachines.ai/training-sampling) to start from basics.
-Here we introduce a few Tinker primitives - the basic components to fine-tune LLMs:
+Here we introduce a few Tinker primitives — the basic components to fine-tune LLMs (see the [quickstart guide](https://tinker-docs.thinkingmachines.ai/tinker/quickstart/) for more details):
 
 ```python
 import tinker
 service_client = tinker.ServiceClient()
 training_client = service_client.create_lora_training_client(
   base_model="meta-llama/Llama-3.2-1B", rank=32,
-)
+).result()
 training_client.forward_backward(...)
 training_client.optim_step(...)
 training_client.save_state(...)
-training_client.load_state(...)
+resumed_client = service_client.create_training_client_from_state(...).result()
 
-sampling_client = training_client.save_weights_and_get_sampling_client()
+sampling_client = training_client.save_weights_and_get_sampling_client().result()
 sampling_client.sample(...)
 ```
 
 See [tinker_cookbook/recipes/sl_loop.py](tinker_cookbook/recipes/sl_loop.py) and [tinker_cookbook/recipes/rl_loop.py](tinker_cookbook/recipes/rl_loop.py) for minimal examples of using these primitives to fine-tune LLMs.
 
-To download the weights of any model:
+### Tutorials
+
+New to Tinker? The [`tutorials/`](tutorials/) directory contains 20+ progressive [marimo](https://marimo.io/) notebooks that walk through core concepts — rendering, loss functions, completers, weight management — and advanced topics such as custom RL environments, DPO, RLHF, and weight export. Run any tutorial with `marimo edit tutorials/101_hello_tinker.py`. See the [tutorials README](tutorials/README.md) for the full list, or browse rendered versions on the [Tinker docs site](https://tinker-docs.thinkingmachines.ai/tutorials).
+
+To export and download trained weights:
 ```python
-rest_client = service_client.create_rest_client()
-future = rest_client.get_checkpoint_archive_url_from_tinker_path(sampling_client.model_path)
-with open(f"model-checkpoint.tar.gz", "wb") as f:
-    f.write(future.result())
+from tinker_cookbook import weights
+
+export = training_client.save_weights_external(name="export").result()
+weights.download(tinker_path=export.path, output_dir="model-checkpoint")
 ```
 
 ### Tinker Cookbook
@@ -65,32 +93,67 @@ with open(f"model-checkpoint.tar.gz", "wb") as f:
 Besides these primitives, we also offer **Tinker Cookbook** (a.k.a. this repo), a library of a wide range of abstractions to help you customize training environments.
 [`tinker_cookbook/recipes/sl_basic.py`](tinker_cookbook/recipes/sl_basic.py) and [`tinker_cookbook/recipes/rl_basic.py`](tinker_cookbook/recipes/rl_basic.py) contain minimal examples to configure supervised learning and reinforcement learning.
 
-We also include a wide range of more sophisticated examples in the [`tinker_cookbook/recipes/`](tinker_cookbook/recipes/) folder:
-1. **[Chat supervised learning](tinker_cookbook/recipes/chat_sl/)**: supervised fine-tuning on conversational datasets like Tulu3.
-2. **[Math reasoning](tinker_cookbook/recipes/math_rl/)**: improve LLM reasoning capability by rewarding it for answering math questions correctly.
-3. **[Preference learning](tinker_cookbook/recipes/preference/)**: showcase a three-stage RLHF pipeline: 1) supervised fine-tuning, 2) learning a reward model, 3) RL against the reward model.
-4. **[Tool use](tinker_cookbook/recipes/search_tool/)**: train LLMs to better use retrieval tools to answer questions more accurately.
-5. **[Prompt distillation](tinker_cookbook/recipes/prompt_distillation/)**: internalize long and complex instructions into LLMs.
-6. **[Multi-Agent](tinker_cookbook/recipes/multiplayer_rl/)**: optimize LLMs to play against another LLM or themselves.
+We also include more complete examples in the [`tinker_cookbook/recipes/`](tinker_cookbook/recipes/) folder:
+- **[Chat SFT](tinker_cookbook/recipes/chat_sl/)**: supervised fine-tuning on conversational datasets (e.g., Tulu3).
+- **[Math RL](tinker_cookbook/recipes/math_rl/)**: reinforcement learning for mathematical reasoning with verifiable rewards.
+- **[Code RL](tinker_cookbook/recipes/code_rl/)**: RL on competitive programming with sandboxed code execution (DeepCoder replication).
+- **[Preference learning](tinker_cookbook/recipes/preference/)**: DPO and a three-stage RLHF pipeline (SFT, reward model, RL).
+- **[Distillation](tinker_cookbook/recipes/distillation/)**: on-policy and off-policy knowledge distillation with single- and multi-teacher configurations.
+- **[Tool use](tinker_cookbook/recipes/search_tool/)**: RL for retrieval-augmented generation (Search-R1 replication).
+- **[Multi-agent](tinker_cookbook/recipes/multiplayer_rl/)**: multi-agent RL with self-play and cross-play.
+- **[Audio](tinker_cookbook/recipes/audio/)**: SFT and RL for Inkling audio inputs, including speech recognition and speaking-style classification.
+- **[VLM image classification](tinker_cookbook/recipes/vlm_classifier/)**: supervised training and evaluation for vision-language models.
 
-These examples are located in each subfolder, and their `README.md` files will walk you through the key implementation details, the commands to run them, and the expected performance.
+The [recipes README](tinker_cookbook/recipes/README.md) covers all available recipes, including Harbor RL, rubric-based grading, VLM classification, and SDFT. Each recipe includes a `README.md` with implementation details, launch commands, and expected results.
+
+### Evaluation (experimental)
+
+Tinker Cookbook includes a [benchmark framework](tinker_cookbook/eval/) for evaluating trained models:
+
+```python
+from tinker_cookbook import cli_utils
+from tinker_cookbook.eval.benchmarks import run_benchmarks, BenchmarkConfig
+
+results = await run_benchmarks(
+    ["gsm8k", "mmlu_pro", "ifeval"],
+    sampling_client, renderer,
+    BenchmarkConfig(save_dir=cli_utils.runs_path("evals", "step500")),
+)
+```
+
+The framework currently supports 12 benchmarks (GSM8K, MATH-500, MMLU-Pro, MMLU-Redux, GPQA, IFEval, MBPP, C-Eval, SuperGPQA, IFBench, AIME 2025, AIME 2026) with verified scores against published results, plus experimental benchmarks such as LiveCodeBench, Terminal Bench, and SWE-bench. Benchmarks can also serve as inline training evaluators via `BenchmarkEvaluator`.
+
+**Note:** Benchmark scores are sensitive to evaluation configuration — system prompts, `max_tokens`, temperature, and timeout settings can shift results significantly. We document our exact settings alongside all reported scores. This framework is under active development; feedback and contributions are welcome. See the [eval README](tinker_cookbook/eval/README.md) for verified scores, configuration details, and instructions for adding new benchmarks.
 
 ### Documentation
 
-The `docs/` directory contains a mirror of the Tinker documentation. These files are synced from our internal documentation site.
+For the full Tinker documentation, visit [tinker-docs.thinkingmachines.ai](https://tinker-docs.thinkingmachines.ai).
 
-**Note:** The documentation files use MDX format (Markdown with JSX), which includes some syntax that isn't standard Markdown. You may see things like `import` statements, `<Callout>` components, or curly-brace expressions. These are artifacts of our documentation framework - the actual content should still be readable as Markdown.
+### Utilities
 
-If you find errors or want to improve the documentation, feel free to submit a PR editing files in `docs/`. We'll sync the changes back to our documentation site.
+Tinker Cookbook also provides reusable building blocks:
+- [`renderers`](tinker_cookbook/renderers/) — bidirectional conversion between token sequences and structured chat messages
+- [`hyperparam_utils`](tinker_cookbook/hyperparam_utils.py) — calibrated per-model LoRA learning rates and LoRA parameter counts
+- [`eval`](tinker_cookbook/eval/) — benchmark framework and inline training evaluators (see [Evaluation](#evaluation-experimental) above)
 
-For the rendered documentation, visit [tinker-docs.thinkingmachines.ai](https://tinker-docs.thinkingmachines.ai).
+## Claude Code Skills
 
-### Import our utilities
+Tinker Cookbook ships with [Claude Code skills](https://docs.anthropic.com/en/docs/claude-code/skills) that teach Claude how to use the Tinker API. Install them so Claude can help you write training code in any project:
 
-Tinker cookbook includes several utilities. Here's a quick overview:
-- [`renderers`](tinker_cookbook/renderers/) converts tokens from/to structured chat message objects
-- [`hyperparam_utils`](tinker_cookbook/hyperparam_utils.py) helps calculate hyperparameters suitable for LoRAs
-- [`evaluation`](tinker_cookbook/eval/evaluators.py) provides abstractions for evaluating Tinker models and [`inspect_evaluation`](tinker_cookbook/eval/inspect_evaluators.py) shows how to integrate with InspectAI to make evaluating on standard benchmarks easy.
+```
+/plugin marketplace add thinking-machines-lab/tinker-cookbook
+```
+
+Then install the **tinker** plugin from the Discover tab (`/plugin` → Discover). Once installed, four skills are available:
+
+| Command | What it does |
+|---|---|
+| `/tinker:research` | Plan and run post-training experiments — SFT, RL, DPO, distillation, evaluation, hyperparameters, model selection, and more |
+| `/tinker:debug` | Diagnose slow training, hangs, output mismatches, renderer issues, and errors |
+| `/tinker:rollout-ui` | Build rollout viewers with messages, tool calls, provenance, aligned comparisons, and accessible diffs; link to W&B for metrics |
+| `/tinker:inkling` | Work with all Inkling models — thinking effort, rendering, post-training, evaluation, and multimodal input |
+
+Skills also trigger automatically based on context — ask Claude to "set up SFT training" and it will load the right skill without a slash command. Skills update automatically when the repo is updated.
 
 ## Development Setup
 
@@ -110,15 +173,15 @@ We welcome PR contributions after our private beta is over. If you have any feed
 ## Citation
 If you use Tinker for your research, please cite it as:
 ```
-Thinking Machines Lab, 2025. Tinker. https://thinkingmachines.ai/tinker/.
+Thinking Machines Lab, 2026. Tinker. https://thinkingmachines.ai/tinker/.
 ```
 
 Or use this BibTeX citation:
 ```
-@misc{tml2025tinker,
+@misc{tml2026tinker,
   author = {Thinking Machines Lab},
   title = {Tinker},
-  year = {2025},
+  year = {2026},
   url = {https://thinkingmachines.ai/tinker/},
 }
 ```

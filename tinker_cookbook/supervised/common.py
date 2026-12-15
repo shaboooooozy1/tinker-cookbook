@@ -1,9 +1,14 @@
 import logging
+import math
+from typing import Literal
 
 import tinker
 import torch
 
 from tinker_cookbook.exceptions import DataValidationError
+from tinker_cookbook.tokenizer_utils import Tokenizer
+
+_logged_reduction_modes: set[str] = set()
 
 logger = logging.getLogger(__name__)
 
@@ -11,7 +16,21 @@ logger = logging.getLogger(__name__)
 def compute_mean_nll(
     logprobs_list: list[tinker.TensorData], weights_list: list[tinker.TensorData]
 ) -> float:
-    """Compute weighted mean negative log likelihood."""
+    """Compute weighted mean negative log-likelihood across a batch.
+
+    For each (logprobs, weights) pair the dot product gives the weighted
+    log-probability; the result is ``-sum(logprobs * weights) / sum(weights)``
+    over the entire batch.
+
+    Args:
+        logprobs_list (list[tinker.TensorData]): Per-token log-probabilities
+            returned by a forward pass, one entry per datum in the batch.
+        weights_list (list[tinker.TensorData]): Per-token loss weights aligned
+            with ``logprobs_list``.
+
+    Returns:
+        float: The mean NLL, or ``nan`` if total weight is zero.
+    """
     total_weighted_logprobs = 0.0
     total_weights = 0.0
 
@@ -28,13 +47,172 @@ def compute_mean_nll(
     return float(-total_weighted_logprobs / total_weights)
 
 
+def _counted_byte_count(token_ids: list[int], counted: list[bool], tokenizer: Tokenizer) -> int:
+    """UTF-8 byte count of the ``counted`` tokens, decoded per contiguous run.
+
+    ``counted[i]`` marks whether ``token_ids[i]`` contributes to BPB (i.e. it is
+    trained and not a special token). Contiguous runs of counted tokens are
+    decoded separately so that gaps (untrained or special tokens) don't merge
+    unrelated spans across the hole.
+
+    Args:
+        token_ids (list[int]): Target token IDs.
+        counted (list[bool]): Per-token inclusion mask, aligned with
+            ``token_ids``.
+        tokenizer (Tokenizer): Tokenizer used to decode tokens back to text.
+
+    Returns:
+        int: Total number of UTF-8 bytes across all counted spans.
+    """
+    total_bytes = 0
+    run: list[int] = []
+    for token_id, is_counted in zip(token_ids, counted, strict=True):
+        if is_counted:
+            run.append(token_id)
+        elif run:
+            total_bytes += _decoded_byte_length(run, tokenizer)
+            run = []
+    if run:
+        total_bytes += _decoded_byte_length(run, tokenizer)
+    return total_bytes
+
+
+def _decoded_byte_length(token_ids: list[int], tokenizer: Tokenizer) -> int:
+    """UTF-8 byte length of ``token_ids`` decoded to text.
+
+    Decodes with ``skip_special_tokens=False``; the caller is responsible for
+    excluding special tokens beforehand so the numerator and denominator cover
+    the same span.
+    """
+    text = tokenizer.decode(token_ids, skip_special_tokens=False)
+    if isinstance(text, list):
+        # Some tokenizers can return a list of piece strings; join them.
+        text = "".join(text)
+    return len(text.encode("utf-8"))
+
+
+def _special_token_ids(tokenizer: Tokenizer) -> frozenset[int]:
+    special_ids = getattr(tokenizer, "all_special_ids", None) or []
+    return frozenset(int(token_id) for token_id in special_ids if token_id is not None)
+
+
+def _is_special_token(
+    token_id: int,
+    tokenizer: Tokenizer,
+    special_ids: frozenset[int],
+) -> bool:
+    if token_id in special_ids:
+        return True
+    is_special_token = getattr(tokenizer, "is_special_token", None)
+    return callable(is_special_token) and bool(is_special_token(token_id))
+
+
+def compute_bpb(
+    logprobs_list: list[tinker.TensorData],
+    weights_list: list[tinker.TensorData],
+    target_tokens_list: list[tinker.TensorData],
+    tokenizer: Tokenizer,
+) -> float:
+    """Compute bits-per-byte (BPB) across a batch: a tokenizer-independent NLL.
+
+    Per-token mean NLL (:func:`compute_mean_nll`) is not comparable across
+    models that use different tokenizers: a coarser tokenizer packs more text
+    into each token (higher nats/token) while a finer one spreads it over more
+    tokens (lower nats/token), even at equal modeling quality. Bits-per-byte
+    removes this dependence by dividing the *total* log-loss (converted to bits)
+    by the number of UTF-8 bytes of the target text::
+
+        bpb = -sum(logprob_i for i in counted) / (ln(2) * bytes(counted tokens))
+
+    A token is *counted* iff it is trained (``weight > 0``) and is not a special
+    token (per ``tokenizer.all_special_ids`` or ``tokenizer.is_special_token``,
+    when available). The same mask drives both the numerator and the byte
+    denominator, so they always cover the identical span.
+
+    Two properties matter:
+
+    * Weights are used only as a ``> 0`` mask, not as multipliers, so the total
+      nats stay correct even when weights are normalized per example
+      (``reduction="mean"``, the SFT default, where a datum's weights sum to 1.0
+      instead of being 0/1).
+    * Special / structural tokens (e.g. end-of-turn markers like ``<|im_end|>``
+      or ``<|eot_id|>``) are excluded from *both* sides. They carry no
+      natural-language bytes and their number varies by chat template, so
+      counting their NLL while dropping their bytes would bias BPB — worst for
+      short completions — and break comparability across templates.
+
+    The denominator counts the UTF-8 bytes of the decoded counted tokens, fixed
+    by the raw text rather than by the tokenization; combined with the matched
+    numerator this yields a proper compression rate comparable across
+    tokenizers. (If a tokenizer exposes no special-token surface, no tokens are
+    treated as special, but both sides still share the same mask and stay
+    consistent.)
+
+    Args:
+        logprobs_list (list[tinker.TensorData]): Per-token log-probabilities,
+            one entry per datum in the batch.
+        weights_list (list[tinker.TensorData]): Per-token loss weights aligned
+            with ``logprobs_list``.
+        target_tokens_list (list[tinker.TensorData]): Per-token target IDs
+            (``loss_fn_inputs["target_tokens"]``) aligned with ``weights_list``,
+            used to recover the target text for the byte count.
+        tokenizer (Tokenizer): Tokenizer used to decode target tokens to bytes.
+
+    Returns:
+        float: Bits per byte, or ``nan`` if the counted target has zero bytes.
+    """
+    special_ids = _special_token_ids(tokenizer)
+    total_nll_nats = 0.0
+    total_bytes = 0
+
+    for logprobs, weights, target_tokens in zip(
+        logprobs_list, weights_list, target_tokens_list, strict=True
+    ):
+        token_ids = [int(t) for t in target_tokens.data]
+        # A token contributes iff it is trained (weight > 0) and not special.
+        # This single mask is used for both the numerator and the byte
+        # denominator, guaranteeing they cover the identical span.
+        counted = [
+            weight > 0 and not _is_special_token(token_id, tokenizer, special_ids)
+            for weight, token_id in zip(weights.data, token_ids, strict=True)
+        ]
+        mask = torch.tensor(counted, dtype=torch.bool)
+        total_nll_nats += float(-logprobs.to_torch()[mask].sum())
+        total_bytes += _counted_byte_count(token_ids, counted, tokenizer)
+
+    if total_bytes == 0:
+        logger.warning("No target bytes found for BPB computation")
+        return float("nan")
+
+    return float(total_nll_nats / (math.log(2) * total_bytes))
+
+
 def create_rightshifted_model_input_and_leftshifted_targets(
     chunks: list[tinker.ModelInputChunk],
 ) -> tuple[tinker.ModelInput, list[int]]:
-    """
-    Given a full sequence of model input chunks, create
-     "inputs" (with last token removed); these are also list[ModelInputChunk] because text+images
-     "targets" (with first token removed); these are list[int] text tokens
+    """Create right-shifted inputs and left-shifted target tokens from a chunk sequence.
+
+    Given the full sequence of model-input chunks, produce:
+
+    * **inputs** -- all chunks with the last token removed (retains images).
+    * **targets** -- all token IDs with the first token removed (image positions
+      are represented as ``0``).
+
+    This implements the standard next-token-prediction shift used for causal
+    language-model training.
+
+    Args:
+        chunks (list[tinker.ModelInputChunk]): Full sequence of text and/or
+            image chunks.  The last chunk must be an ``EncodedTextChunk``.
+
+    Returns:
+        tuple[tinker.ModelInput, list[int]]: A ``(model_input, target_tokens)``
+        pair where ``model_input`` has length ``N-1`` and ``target_tokens`` is
+        a list of ``N-1`` integer token IDs.
+
+    Raises:
+        DataValidationError: If the last chunk is not a text chunk or the
+            total length is less than 2.
     """
     assert len(chunks) >= 1, "must have at least one chunk"
 
@@ -69,22 +247,42 @@ def datum_from_model_input_weights(
     model_input: tinker.ModelInput,
     weights: torch.Tensor,
     max_length: int | None = None,
+    reduction: Literal["none", "mean"] = "none",
 ) -> tinker.Datum:
-    """
-    Create a Datum from a ModelInput and weights tensor.
+    """Create a training Datum from a ModelInput and per-token weights tensor.
 
-    Performs max_length truncation and next-token slicing to create input and target.
-    Text chunks can be truncated, but image chunks must be wholly discarded to stay
-    within max_length.
+    Performs ``max_length`` truncation and next-token slicing to produce the
+    input / target pair consumed by the cross-entropy loss function.  Text
+    chunks can be partially truncated; image chunks are discarded whole if
+    they would exceed ``max_length``.
 
     Args:
-        model_input: The model input containing a sequence of text and/or image chunks
-        weights: The weights tensor aligned with the model_input length
-        max_length: Optional maximum sequence length. If provided, truncates to this length.
-                   Image chunks are discarded entirely if they would exceed max_length.
+        model_input (tinker.ModelInput): The model input containing a sequence
+            of text and/or image chunks.
+        weights (torch.Tensor): 1-D float tensor of per-token loss weights,
+            aligned with ``model_input.length``.
+        max_length (int | None): Optional maximum sequence length.  If
+            provided, the input is truncated from the right to fit.
+        reduction (Literal["none", "mean"]): How to reduce per-token loss
+            weights after slicing.  ``"none"`` preserves raw weights
+            (token-sum loss).  ``"mean"`` normalizes weights to sum to 1.0
+            per example (token-mean loss), making gradient magnitudes
+            consistent across variable-length sequences.
+            Defaults to ``"none"``.
 
     Returns:
-        A Datum with model_input (input tokens) and loss_fn_inputs (target tokens and weights)
+        tinker.Datum: A datum whose ``model_input`` holds the right-shifted
+        input tokens and whose ``loss_fn_inputs`` contains ``"weights"`` and
+        ``"target_tokens"`` ``TensorData`` entries.
+
+    Example::
+
+        from tinker_cookbook.supervised.common import datum_from_model_input_weights
+
+        datum = datum_from_model_input_weights(model_input, weights, max_length=2048)
+        datum = datum_from_model_input_weights(
+            model_input, weights, max_length=2048, reduction="mean",
+        )
     """
 
     model_input_chunks = list(model_input.chunks)
@@ -112,6 +310,15 @@ def datum_from_model_input_weights(
                 model_input_chunks.pop()
                 total_length -= last.length
 
+    # Empty text chunks can appear when a renderer emits a header for an empty
+    # assistant message. They have no targets/weights, but a trailing empty
+    # chunk would prevent the right-shift below from dropping the last real token.
+    model_input_chunks = [
+        chunk
+        for chunk in model_input_chunks
+        if not (isinstance(chunk, tinker.types.EncodedTextChunk) and chunk.length == 0)
+    ]
+
     # Remove trailing images (no text to predict after them)
     while model_input_chunks and isinstance(
         model_input_chunks[-1], (tinker.types.ImageChunk, tinker.types.ImageAssetPointerChunk)
@@ -122,6 +329,17 @@ def datum_from_model_input_weights(
         model_input_chunks
     )
     weights = weights[1 : len(target_tokens) + 1]
+
+    # Apply weight reduction
+    if reduction == "mean":
+        total = float(weights.sum())
+        if total > 0:
+            weights = weights / total
+        if "mean" not in _logged_reduction_modes:
+            logger.info("Weight reduction: 'mean' (token-mean loss)")
+            _logged_reduction_modes.add("mean")
+    elif reduction != "none":
+        raise ValueError(f"Unknown reduction mode: {reduction!r}")
 
     return tinker.Datum(
         model_input=input_model_input,

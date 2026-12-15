@@ -13,6 +13,7 @@ import tinker
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import (
     Message,
+    ParseTermination,
     RenderContext,
     RenderedMessage,
     Renderer,
@@ -313,8 +314,8 @@ class _MinimalRenderer(Renderer):
     def render_message(self, message: Message, ctx: RenderContext) -> RenderedMessage:
         raise NotImplementedError
 
-    def parse_response(self, response: list[int]) -> tuple[Message, bool]:
-        return {"role": "assistant", "content": "anything"}, True
+    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
+        return {"role": "assistant", "content": "anything"}, ParseTermination.STOP_SEQUENCE
 
 
 def test_renderers_that_do_not_opt_in_return_none():

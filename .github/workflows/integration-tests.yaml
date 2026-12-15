@@ -1,0 +1,104 @@
+name: integration-tests
+
+on:
+  push:
+    branches: [main, staging]
+  schedule:
+    # tests/integration checks the live Tinker model list, which can change on days without a push.
+    - cron: "0 5 * * *"  # daily at 5am UTC
+  workflow_dispatch:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    name: integration tests
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+
+      - name: venv
+        run: uv venv && uv sync --all-extras
+
+      - name: pytest (integration)
+        run: uv run pytest tests/integration/ -v
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TINKER_API_KEY: ${{ secrets.TINKER_API_KEY }}
+
+  weights:
+    if: github.repository == 'thinking-machines-lab/tinker-cookbook' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - test_export_gpt_oss
+          - test_export_qwen3
+          - test_export_qwen3_5
+          - test_export_deepseek
+          - test_adapter_qwen3
+          - test_adapter_gpt_oss
+          - test_adapter_qwen3_5
+          - test_adapter_kimi
+          - test_adapter_deepseek
+          - test_strategy_consistency
+          - test_quantized
+          - test_quantized_equivalence
+          - test_lifecycle
+
+    name: ${{ matrix.test }}
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+
+      - name: venv
+        run: uv venv && uv sync --all-extras
+
+      - name: run test
+        run: uv run pytest tests/weights/${{ matrix.test }}.py -v --timeout=120
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TINKER_API_KEY: ${{ secrets.TINKER_API_KEY }}
+
+  # The publish tests share one HF repo, so they run in one job, one run at a time.
+  publish:
+    if: github.repository == 'thinking-machines-lab/tinker-cookbook' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    # Holds HF_TOKEN, which can write to the test repo; the environment admits only main.
+    environment: hf-integration-tests
+    timeout-minutes: 20
+    concurrency:
+      group: hf-publish-tests
+      cancel-in-progress: false
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+
+      - name: venv
+        run: uv venv && uv sync --all-extras
+
+      - name: run tests
+        run: uv run pytest tests/weights/test_publish.py tests/weights/test_adapter_publish.py -v --timeout=120
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TINKER_API_KEY: ${{ secrets.TINKER_API_KEY }}

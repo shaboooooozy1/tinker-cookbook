@@ -16,7 +16,7 @@ from tinker_cookbook.recipes.rubric.data import (
     RubricBasedDatapoint,
     RubricDatapointListBuilder,
 )
-from tinker_cookbook.renderers import Renderer, get_renderer
+from tinker_cookbook.renderers import Renderer, get_renderer, get_text_content
 from tinker_cookbook.rl.types import (
     Action,
     ActionExtra,
@@ -72,8 +72,7 @@ class RubricGradedEnv(Env):
 
         # obtain the response from the grader and convert it to a score
         grader_response = await self.grader_llm(grader_prompt)
-        grader_response_content = grader_response["content"]
-        assert isinstance(grader_response_content, str), "Grader response content must be a string"
+        grader_response_content = get_text_content(grader_response)
         score = rubric.extract_score(grader_response_content)
         if self.debug:
             print(colored("=" * 80, "yellow"))
@@ -93,9 +92,13 @@ class RubricGradedEnv(Env):
             logtree.log_formatter(ConversationFormatter(messages=self.convo))
 
         # obtain the policy action message
-        (policy_action_message, parse_success) = self.renderer.parse_response(action)
-        parse_success_bool = bool(parse_success)
-        format_score = float(parse_success_bool)
+        (policy_action_message, termination) = self.renderer.parse_response(action)
+        # Mirrors ProblemEnv's strict default: stop-sequence termination is the
+        # only "well-formed" outcome for format-reward shaping. EOS-only
+        # termination (relevant only for RoleColonRenderer) does not earn the
+        # format reward — keep eval grading and RL training consistent.
+        format_valid = termination.is_stop_sequence
+        format_score = float(format_valid)
 
         if self.debug:
             print("\n" + colored("=" * 80, "blue"))
@@ -107,11 +110,11 @@ class RubricGradedEnv(Env):
             print(colored("DEBUG: Policy Action Message", "green"))
             print(colored("=" * 80, "green"))
             print(colored(json.dumps(policy_action_message, indent=2), "green") + "\n")
-            print(colored(f"Parse Success: {parse_success}", "green") + "\n")
+            print(colored(f"Termination: {termination}", "green") + "\n")
 
         with logtree.scope_header("Policy Response"):
             logtree.log_formatter(ConversationFormatter(messages=[policy_action_message]))
-            logtree.log_text(f"Parse success: {parse_success}")
+            logtree.log_text(f"Termination: {termination}")
 
         convo = self.convo + [policy_action_message]
         results = await asyncio.gather(
@@ -147,7 +150,7 @@ class RubricGradedEnv(Env):
             logtree.table_from_dict(
                 {
                     "rubric_score_mean": f"{avg_score:.3f}",
-                    "format_parse_success": parse_success_bool,
+                    "format_valid": format_valid,
                     "format_penalty": f"{format_penalty:.3f}",
                     "total_reward": f"{total_reward:.3f}",
                 },
@@ -164,7 +167,8 @@ class RubricGradedEnv(Env):
                 "rubric_score": avg_score,
             },
             logs={
-                "parse_success": int(parse_success_bool),
+                "format_valid": int(format_valid),
+                "termination": str(termination),
                 "num_rubrics": len(self.rubric_items),
             },
         )
@@ -224,14 +228,19 @@ class RubricGradedDatasetBuilder(RLDatasetBuilder):
     test_datapoint_list_builder: RubricDatapointListBuilder | None = None
 
     base_url: str | None = None
-    grader_llm_name: str = "Qwen/Qwen3-30B-A3B-Instruct-2507"
+    grader_llm_name: str = "Qwen/Qwen3.6-35B-A3B"
+    grader_renderer_name: str | None = None
 
     def _get_grader_llm(self) -> MessageCompleter:
         tokenizer = get_tokenizer(self.grader_llm_name)
-        renderer_name = model_info.get_recommended_renderer_name(self.grader_llm_name)
+        renderer_name = self.grader_renderer_name or model_info.get_recommended_renderer_name(
+            self.grader_llm_name
+        )
         renderer = get_renderer(name=renderer_name, tokenizer=tokenizer)
         service_client = tinker.ServiceClient(base_url=self.base_url)
-        sampling_client = service_client.create_sampling_client(base_model=self.grader_llm_name)
+        sampling_client = service_client.create_sampling_client(
+            base_model=self.grader_llm_name
+        ).result()
         return TinkerMessageCompleter(
             sampling_client=sampling_client, renderer=renderer, max_tokens=2048
         )

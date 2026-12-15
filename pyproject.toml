@@ -17,16 +17,23 @@ dependencies = [
     "datasets>=2.14.0",
     "huggingface_hub>=0.20.0",
     "numpy>=1.24.0",
-    "pillow>=10.0.0",
+    "pillow>=10.1.0",
     "pydantic>=2.0.0",
+    "pyrage>=1.4.0",  # age decryption of temporary external weights exports
     "rich>=13.0.0",
     "safetensors>=0.4.0",
     "termcolor>=2.0.0",
     "tiktoken>=0.12.0", # Required for Kimi tokenizer
-    "tinker>=0.9.0",
-    "torch>=2.0",
+    "tinker>=0.38.0",
+    "tml-renderers>=0.5.2",
+    "torch>=2.10", # tml_renderers uses libtorch's stable C ABI, added in 2.10
     "tqdm>=4.60.0",
-    "transformers>=4.57.6,<=5.3.0",
+    # Known-bad releases are excluded rather than capping the upper bound:
+    # - 5.3.0 and 5.6.x: AutoTokenizer resolves DeepSeek V3 to LlamaTokenizer, which
+    #   drops spaces on decode (huggingface/transformers#44801).
+    # - 5.4.x: Qwen VL image processing requires torchvision.
+    # - 5.4.0-5.5.3: AutoTokenizer resolved Kimi K2 to the wrong class on some platforms.
+    "transformers>=4.57.6,!=5.3.0,!=5.4.*,!=5.5.0,!=5.5.1,!=5.5.2,!=5.5.3,!=5.6.*",
 ]
 
 [project.urls]
@@ -42,21 +49,39 @@ dev = [
     "ruff>=0.4.0",
     "pyright>=1.1.300",
 ]
+audio = [
+    "jiwer>=3.0.0",
+    "soundfile>=0.12.0",
+]
+harbor = [
+    "harbor>=0.26.0; python_version >= '3.12'",
+]
 math-rl = [
     "math-verify>=0.5.0",
     "pylatexenc>=2.0",
     "sympy>=1.12.0",
 ]
 modal = [
-    "modal>=1.0.0",
+    "modal>=1.5.1",
 ]
 multiplayer-rl = [
     "textarena>=0.7.4",
+]
+tutorials = [
+    "marimo>=0.23.8",
+    "matplotlib>=3.7.0",
+    "tinker_cookbook[math-rl]",
 ]
 vector-search = [
     "chromadb>=1.0.0",
     "google-genai>=1.0.0",
     "huggingface_hub>=0.20.0",
+]
+cloud = [
+    "fsspec>=2023.1.0",
+    "gcsfs>=2023.1.0",
+    "s3fs>=2023.1.0",
+    "adlfs>=2023.1.0",
 ]
 wandb = [
     "wandb>=0.16.0",
@@ -77,9 +102,47 @@ inspect = [
     "inspect-evals>=0.3.106",
 ]
 litellm = [
-    "litellm>=1.80.0,!=1.82.7,!=1.82.8",
+    # Exact pin: litellm 1.82.7/1.82.8 shipped malware on PyPI, so bump on purpose to releases at least 7 days old.
+    "litellm==1.105.1",
+]
+eval-math500 = [
+    "tinker_cookbook[math-rl]",
+]
+eval-hmmt = [
+    "antlr4-python3-runtime>=4.11,<4.14",
+]
+eval-mbpp = [
+    "tinker_cookbook[modal]",
+]
+eval-livecodebench = [
+    "tinker_cookbook[modal]",
+]
+eval-terminal-bench = [
+    "tinker_cookbook[modal]",
+]
+eval-swe-bench = [
+    "tinker_cookbook[modal]",
+]
+eval-ifbench = [
+    # The ifbench package must also be installed separately (not on PyPI):
+    #   uv pip install 'ifbench @ git+https://github.com/allenai/IFBench.git'
+    "nltk",
+    "emoji",
+    "syllapy",
+    "langdetect",
+]
+eval = [
+    "tinker_cookbook[eval-math500]",
+    "tinker_cookbook[eval-hmmt]",
+    "tinker_cookbook[eval-mbpp]",
+    "tinker_cookbook[eval-livecodebench]",
+    "tinker_cookbook[eval-terminal-bench]",
+    "tinker_cookbook[eval-swe-bench]",
+    "tinker_cookbook[eval-ifbench]",
 ]
 all = [
+    "tinker_cookbook[eval]",
+    "tinker_cookbook[audio]",
     "tinker_cookbook[math-rl]",
     "tinker_cookbook[modal]",
     "tinker_cookbook[multiplayer-rl]",
@@ -106,6 +169,12 @@ version-file = "tinker_cookbook/_version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["tinker_cookbook"]
 exclude = ["*_test.py", "**/results/"]
+
+[tool.uv]
+exclude-newer = "7 days"
+# tinker and tml-renderers are our own packages, and the cookbook often requires a release that
+# is only days old. Their dependencies still go through the cooldown.
+exclude-newer-package = { tinker = false, tml-renderers = false }
 
 [tool.pytest.ini_options]
 testpaths = ["tinker_cookbook", "tests"]
@@ -164,3 +233,6 @@ exclude = [
     # Vendored from HuggingFace, kept identical to upstream
     "kimi-k2.5-hf-tokenizer/tool_declaration_ts.py",
 ]
+# PyTorch's __init__.py doesn't declare __all__, so recent pyright versions
+# flag every torch.* symbol as a private import. See pytorch/pytorch#50798.
+reportPrivateImportUsage = "none"

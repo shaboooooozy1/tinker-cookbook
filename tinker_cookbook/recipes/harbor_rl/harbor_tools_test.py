@@ -32,7 +32,7 @@ class FakeSandbox:
     def set_command_result(self, command: str, result: SandboxResult) -> None:
         self._command_results[command] = result
 
-    async def send_heartbeat(self) -> None:
+    async def send_heartbeat(self, timeout: int = 30) -> None:
         pass
 
     async def run_command(
@@ -131,10 +131,13 @@ class TestHarborReward:
         assert info["grading_error"] == 1.0
 
     def test_upload_tests(self, tmp_path: Path) -> None:
-        """Files are uploaded; .sh files marked executable; subdirs skipped."""
+        """Files are uploaded recursively; .sh files marked executable."""
         (tmp_path / "test.sh").write_text("#!/bin/bash\necho ok")
         (tmp_path / "helper.py").write_text("print('hi')")
-        (tmp_path / "subdir").mkdir()
+        (tmp_path / "fixtures").mkdir()
+        (tmp_path / "fixtures" / "expected.txt").write_text("expected")
+        (tmp_path / "fixtures" / "nested").mkdir()
+        (tmp_path / "fixtures" / "nested" / "deep.py").write_text("# deep")
 
         sandbox = FakeSandbox()
         sandbox.files["/logs/verifier/reward.txt"] = "1.0"
@@ -144,10 +147,11 @@ class TestHarborReward:
 
         assert "/tests/test.sh" in sandbox.files
         assert "/tests/helper.py" in sandbox.files
+        assert "/tests/fixtures/expected.txt" in sandbox.files
+        assert "/tests/fixtures/nested/deep.py" in sandbox.files
         assert "/tests/test.sh" in sandbox.executable_files
         assert "/tests/helper.py" not in sandbox.executable_files
-        # subdir should not be uploaded
-        assert not any("subdir" in p for p in sandbox.files if p.startswith("/tests/"))
+        assert "/tests/fixtures/expected.txt" not in sandbox.executable_files
 
 
 # ---------------------------------------------------------------------------
@@ -209,8 +213,8 @@ class TestHarborEnvGroupBuilderPickle:
         """HarborEnvGroupBuilder survives pickle/unpickle with default sandbox_factory."""
         builder = HarborEnvGroupBuilder(
             task=self._make_task(tmp_path),
-            model_name="meta-llama/Llama-3.1-8B-Instruct",
-            renderer_name="llama3",
+            model_name="Qwen/Qwen3.5-9B",
+            renderer_name="qwen3_5_disable_thinking",
             max_turns=5,
             group_size=2,
         )
@@ -232,8 +236,8 @@ class TestHarborEnvGroupBuilderPickle:
         """Non-default scalar parameters survive pickle roundtrip."""
         builder = HarborEnvGroupBuilder(
             task=self._make_task(tmp_path),
-            model_name="meta-llama/Llama-3.1-8B-Instruct",
-            renderer_name="llama3",
+            model_name="Qwen/Qwen3.5-9B",
+            renderer_name="qwen3_5_disable_thinking",
             max_turns=5,
             group_size=2,
             sandbox_timeout=300,
