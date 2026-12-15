@@ -11,8 +11,10 @@ import io
 import json
 import logging
 import os
+import re
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import traceback
@@ -600,6 +602,17 @@ def _mkdir_ignoring_case(directory: Path) -> Iterator[list[str]]:
 
     with patch.object(_Dir, "_mkdir", mkdir):
         yield refused
+
+
+def _folds_case(directory: Path) -> bool:
+    """Whether the filesystem *directory* is on reads a name in another case as the same
+    name (as APFS and NTFS do by default)."""
+    probe = directory / "Case-Probe"
+    probe.mkdir()
+    try:
+        return (directory / "case-probe").exists()
+    finally:
+        probe.rmdir()
 
 
 # How the error ends when originals are kept in the staging directory.
@@ -2054,6 +2067,8 @@ class TestExternalWeights:
     ):
         # Both spellings are files of their own (on a filesystem that keeps case), in
         # whichever order they are listed.
+        if _folds_case(tmp_path):
+            pytest.skip("this filesystem reads both spellings as one file")
         for spelling in ("README.md", "readme.md"):
             (tmp_path / spelling).write_bytes(spelling.encode())
 
@@ -3072,6 +3087,8 @@ class TestExternalWeights:
         # Where case is kept apart: this download makes Sub (beside it, or in another
         # directory), and another process sub, which is not a name this filesystem reads
         # as Sub, though it differs only in case.
+        if not under and _folds_case(tmp_path):
+            pytest.skip("this filesystem reads sub as Sub, so no other process can make it")
         urls = {f"{under}Sub/a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
         service_client, _, _ = _clients(_urls_response(urls))
         real_move = _Dir.move
@@ -11957,3 +11974,382 @@ def test_a_same_owners_file_put_in_place_of_a_move_in_whose_staged_copy_was_not_
         assert "a.json as backup-0" in message, message
     else:
         assert message.endswith("left as they are: a.json."), message
+
+
+@pytest.mark.parametrize(
+    ("platform", "version", "ignores"),
+    [
+        ("win32", (3, 11, 9), True),
+        ("win32", (3, 11, 10), False),
+        ("win32", (3, 12, 0), True),
+        ("win32", (3, 12, 3), True),
+        ("win32", (3, 12, 4), False),
+        ("win32", (3, 13, 0), False),
+        ("linux", (3, 11, 0), False),
+        ("darwin", (3, 12, 0), False),
+    ],
+)
+def test_mkdir_ignores_a_private_mode_on_windows_before_python_3_11_10_and_3_12_4(
+    platform: str, version: tuple[int, int, int], ignores: bool
+):
+    # gh-118486 (CVE-2024-4030) made os.mkdir apply mode 0o700 on Windows.
+    assert _download._mkdir_ignores_private_mode(platform, version) == ignores
+
+
+def test_staging_is_made_private_where_mkdir_ignores_its_mode(tmp_path: Path, file_ops_mode: bool):
+    # On Windows before Python 3.11.10 and 3.12.4, os.mkdir(path, 0o700) leaves the
+    # staging directory with the entries of output_dir's ACL that directories inherit:
+    # one that applies only to what is made in output_dir can let users change the files
+    # staged and the originals moved aside, though they cannot change output_dir.
+    urls = {"a.json": "https://storage/a", "sub/b.json": "https://storage/b"}
+    service_client, _, _ = _clients(_urls_response(urls))
+    made_private: list[Path] = []
+
+    def mkdir_private(path: str | Path) -> None:
+        made_private.append(Path(path))
+        os.mkdir(path, 0o700)
+
+    bodies = {"https://storage/a": b"new-a", "https://storage/b": b"new-b"}
+    with (
+        _patched(service_client, bodies),
+        patch.object(_download, "_mkdir_ignores_private_mode", lambda platform, version: True),
+        patch.object(_download, "_mkdir_private_on_windows", mkdir_private),
+    ):
+        download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+    # Only the staging directory, and only with paths (Windows has no descriptors).
+    if file_ops_mode:
+        assert made_private == []
+    else:
+        (made,) = made_private
+        assert made.parent == tmp_path and _is_staging_name(made.name)
+    assert (tmp_path / "a.json").read_bytes() == b"new-a"
+    assert (tmp_path / "sub" / "b.json").read_bytes() == b"new-b"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a.json", "sub"]
+
+
+class _FakeWinFunction:
+    """A function of a DLL as ctypes gives it, calling *function*."""
+
+    def __init__(self, function: Callable[..., Any]):
+        self.function = function
+        self.argtypes: Any = None
+        self.restype: Any = None
+
+    def __call__(self, *args: Any) -> Any:
+        return self.function(*args)
+
+
+class _FakeWinApi:
+    """advapi32 and kernel32 as _mkdir_private_on_windows uses them: directories are made
+    with os.mkdir, and the security descriptors asked for are recorded."""
+
+    DESCRIPTOR = 0xD5C
+
+    def __init__(self, failing: str | None):
+        self.failing = failing
+        self.loaded: list[tuple[str, bool]] = []
+        self.converted: list[tuple[str, int]] = []
+        self.created: list[tuple[str, int | None]] = []
+        self.freed: list[int | None] = []
+        self.last_error = 0
+        self.ConvertStringSecurityDescriptorToSecurityDescriptorW = _FakeWinFunction(self._convert)
+        self.CreateDirectoryW = _FakeWinFunction(self._create)
+        self.LocalFree = _FakeWinFunction(self._free)
+
+    def load(self, name: str, use_last_error: bool = False) -> _FakeWinApi:
+        self.loaded.append((name, use_last_error))
+        return self
+
+    def _convert(self, sddl: str, revision: int, descriptor_p: Any, size_p: Any) -> int:
+        self.converted.append((sddl, revision))
+        if self.failing == "convert":
+            self.last_error = 1336  # ERROR_INVALID_ACL
+            return 0
+        descriptor_p._obj.value = self.DESCRIPTOR
+        return 1
+
+    def _create(self, path: str, attributes_p: Any) -> int:
+        attributes = attributes_p._obj
+        assert attributes.nLength == ctypes.sizeof(attributes)
+        assert not attributes.bInheritHandle
+        self.created.append((path, attributes.lpSecurityDescriptor))
+        if self.failing == "create":
+            self.last_error = 183  # ERROR_ALREADY_EXISTS
+            return 0
+        os.mkdir(path)
+        return 1
+
+    def _free(self, descriptor: Any) -> None:
+        self.freed.append(descriptor.value)
+
+
+@pytest.mark.parametrize("failing", [None, "convert", "create"])
+def test_a_private_directory_is_made_on_windows_with_the_acl_python_gives_mode_0o700(
+    tmp_path: Path, failing: str | None
+):
+    api = _FakeWinApi(failing)
+    errors = {
+        1336: OSError(errno.EINVAL, "The access control list (ACL) structure is invalid"),
+        183: FileExistsError(errno.EEXIST, "Cannot create a file when that file already exists"),
+    }
+    path = tmp_path / "d"
+    with (
+        patch.object(ctypes, "WinDLL", api.load, create=True),
+        patch.object(ctypes, "get_last_error", lambda: api.last_error, create=True),
+        patch.object(ctypes, "WinError", errors.__getitem__, create=True),
+    ):
+        if failing is None:
+            _download._mkdir_private_on_windows(path)
+        else:
+            with pytest.raises(OSError) as raised:
+                _download._mkdir_private_on_windows(path)
+            assert raised.value is errors[api.last_error]
+
+    assert api.loaded == [("advapi32", True), ("kernel32", True)]
+    # Not inherited (P); SYSTEM, Administrators and the owner, for what is made in it too.
+    sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+    assert api.converted == [(sddl, 1)]
+    if failing == "convert":
+        assert api.created == [] and api.freed == []
+        assert not path.exists()
+        return
+    assert api.created == [(str(path), api.DESCRIPTOR)]
+    assert api.freed == [api.DESCRIPTOR]
+    assert path.is_dir() == (failing is None)
+
+
+def _acl_entries(path: Path) -> list[str]:
+    """The entries of *path*'s ACL on macOS as `ls -le` shows them, without their numbers."""
+    shown = subprocess.run(
+        ["ls", "-led", str(path)], check=True, capture_output=True, text=True
+    ).stdout
+    return re.findall(r"^\s*\d+: (.*)$", shown, re.MULTILINE)
+
+
+def _add_acl_entry(path: Path, entry: str) -> None:
+    """Add *entry*, in the syntax of chmod +a, to the ACL of *path* on macOS."""
+    subprocess.run(["chmod", "+a", entry, str(path)], check=True)
+
+
+@contextmanager
+def _descriptor_dir(path: Path) -> Iterator[_Dir]:
+    """*path* as a _Dir that holds a descriptor, whether or not the download uses them."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    with _Dir(path, fd, _identity(os.fstat(fd))) as directory:
+        yield directory
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses the C library and ACLs of macOS")
+class TestOnMacOS:
+    """What the download reads and changes through the C library on macOS, for real: the
+    tests above give it a fake that follows kauth_acl_inherit in xnu."""
+
+    def test_the_filesystem_a_directory_is_on_is_told(self, tmp_path: Path):
+        with _descriptor_dir(tmp_path) as directory:
+            assert directory._fd is not None
+            found = _download._macos_statfs(directory._fd)
+            assert found is not None
+            # The type, where it is mounted and what from, as df tells them.
+            names = ctypes.addressof(found) + _download._MacStatFs.f_names.offset
+            shown = subprocess.run(
+                ["df", str(tmp_path)], check=True, capture_output=True, text=True
+            ).stdout.splitlines()[-1]
+            assert found.f_names == b"apfs"
+            assert ctypes.string_at(names + 16).decode() == shown.split()[-1]
+            assert ctypes.string_at(names + 16 + 1024).decode() == shown.split()[0]
+            assert found.f_flags & _download._MNT_LOCAL
+            assert not _download._server_decides_access(directory._fd)
+            assert not _download._owners_made_up(directory._fd)
+
+    def test_the_entries_of_an_acl_that_apply_to_a_directory_are_told(self, tmp_path: Path):
+        directory = tmp_path / "d"
+        directory.mkdir()
+        directory.chmod(0o700)
+        assert _acl_entries(directory) == []
+        with _descriptor_dir(directory) as opened:
+            assert opened._fd is not None
+            assert not _download._macos_acl(opened._fd)
+            assert not _others_can_change(opened)
+            _add_acl_entry(directory, "everyone allow readattr,directory_inherit,only_inherit")
+            assert not _download._macos_acl(opened._fd)
+            assert not _others_can_change(opened)
+            _add_acl_entry(directory, "everyone allow add_file,delete_child,file_inherit")
+            assert _download._macos_acl(opened._fd)
+            assert _others_can_change(opened)
+            assert len(_acl_entries(directory)) == 2  # Only read.
+            # Made inherit-only, they no longer apply, and are still given to what is made
+            # in it.
+            assert _download._macos_acl(opened._fd, inherit_only=True)
+            assert not _download._macos_acl(opened._fd)
+            assert not _others_can_change(opened)
+            entries = _acl_entries(directory)
+            assert len(entries) == 2 and all("only_inherit" in e for e in entries), entries
+            assert any("file_inherit" in e for e in entries), entries
+        (directory / "f").write_bytes(b"")
+        # The entry that inherits to files, without its inheritance flags (add_file is
+        # write for a file); not the one that inherits to directories only.
+        assert _acl_entries(directory / "f") == ["group:everyone inherited allow write"]
+
+    @pytest.mark.parametrize(
+        ("flags", "file_gets_it", "file_below_gets_it"),
+        [
+            ("file_inherit,directory_inherit", True, True),
+            ("file_inherit,directory_inherit,limit_inherit", True, False),
+            ("file_inherit", True, False),
+            ("file_inherit,only_inherit", True, False),
+            ("directory_inherit,limit_inherit", False, False),
+            ("directory_inherit", False, False),
+        ],
+    )
+    def test_entries_a_file_gets_but_one_in_a_directory_made_there_does_not_are_told(
+        self, tmp_path: Path, flags: str, file_gets_it: bool, file_below_gets_it: bool
+    ):
+        # The kernel decides which entries each new file gets: the refusal before a
+        # download (see _macos_acl_not_passed_on) must find just those that a file made
+        # in the output dir gets but one made in a directory made there does not.
+        out = tmp_path / "out"
+        out.mkdir()
+        _add_acl_entry(out, f"everyone allow readattr,{flags}")
+        (out / "f").write_bytes(b"")
+        (out / "d").mkdir()
+        (out / "d" / "f").write_bytes(b"")
+        assert bool(_acl_entries(out / "f")) == file_gets_it
+        assert bool(_acl_entries(out / "d" / "f")) == file_below_gets_it
+        with _descriptor_dir(out) as opened:
+            assert opened._fd is not None
+            not_passed_on = _download._macos_acl_not_passed_on(opened._fd)
+        assert not_passed_on == (file_gets_it and not file_below_gets_it)
+
+    def test_an_output_dir_with_an_entry_staging_would_not_pass_on_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        _add_acl_entry(out, "everyone allow readattr,file_inherit,directory_inherit,limit_inherit")
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}) as urlopen,
+            pytest.raises(WeightsDownloadError, match="Choose an output directory without them"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+        urlopen.assert_not_called()
+        assert (out / "a.json").read_bytes() == b"old-a"
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "everyone allow readattr,file_inherit,directory_inherit",
+            "everyone allow list,search,add_file,delete_child,directory_inherit,only_inherit",
+            "everyone allow readattr,directory_inherit,limit_inherit",
+        ],
+        ids=["for-files-too", "for-directories-only", "for-directories-not-passed-on"],
+    )
+    def test_staged_files_get_the_acl_a_file_made_in_the_output_dir_gets(
+        self, tmp_path: Path, file_ops_mode: bool, entry: str
+    ):
+        # Each entry applies to the staging directory, which inherits it (the last
+        # without its inheritance flags): made inherit-only there, it no longer lets
+        # others change what is staged, and still gives the files staged the entries a
+        # file made in the output dir gets.
+        if not file_ops_mode:
+            pytest.skip("with paths (Windows), ACLs are not looked at")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        _add_acl_entry(out, entry)
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_write_manifest = _download._write_manifest
+        seen: list[tuple[list[str], bool]] = []
+
+        def write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
+            seen.append((_acl_entries(staging.path), _others_can_change(staging)))
+            real_write_manifest(staging, staged)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_download, "_write_manifest", write_manifest),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        ((staging_entries, others_can_change),) = seen
+        assert len(staging_entries) == 1 and "only_inherit" in staging_entries[0], seen
+        assert not others_can_change
+        assert (out / "a.json").read_bytes() == b"new-a"
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        (out / "direct.json").write_bytes(b"")
+        assert _acl_entries(out / "a.json") == _acl_entries(out / "direct.json")
+
+
+def _dacl(path: Path) -> str:
+    """The DACL of *path* on Windows, in SDDL, its entries in the order they are stored,
+    as cacls shows it (as CPython's own test of os.mkdir with mode 0o700 reads it; Get-Acl
+    sorts the entries)."""
+    shown = subprocess.run(
+        ["cacls.exe", str(path), "/s"], check=True, capture_output=True, encoding="oem"
+    ).stdout
+    # The path, then the DACL in quotes.
+    sddl = shown.strip().rsplit(" ", 1)[1].strip('"')
+    return sddl[sddl.index("D:") :]
+
+
+def _let_everyone_change_what_is_made_in(path: Path) -> None:
+    """Give Everyone (S-1-1-0) Modify on what is made in the directory *path* on Windows,
+    but not on *path* itself (inherit-only)."""
+    subprocess.run(
+        ["icacls", str(path), "/grant", "*S-1-1-0:(OI)(CI)(IO)(M)"],
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses the ACLs of Windows")
+class TestOnWindows:
+    """What the download does to keep its staging directory private on Windows, for
+    real: os.mkdir ignores the mode there before Python 3.11.10 and 3.12.4."""
+
+    def test_a_private_directory_is_made_with_the_acl_python_gives_mode_0o700(self, tmp_path: Path):
+        out = tmp_path / "out"
+        out.mkdir()
+        _let_everyone_change_what_is_made_in(out)
+        assert "WD" in _dacl(out)  # Everyone, as SDDL names it.
+        _download._mkdir_private_on_windows(out / "made")
+        made = _dacl(out / "made")
+        # Protected (P): its parent's entries are not inherited.
+        assert made == "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+        os.mkdir(out / "by-python", 0o700)
+        if _download._mkdir_ignores_private_mode(sys.platform, tuple(sys.version_info[:3])):
+            assert "WD" in _dacl(out / "by-python")  # Inherited: the mode is ignored.
+        else:
+            assert _dacl(out / "by-python") == made
+
+    def test_staging_does_not_let_in_whom_output_dir_lets_change_what_is_made_in_it(
+        self, tmp_path: Path
+    ):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old-a")
+        _let_everyone_change_what_is_made_in(out)
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        real_write_manifest = _download._write_manifest
+        seen: list[str] = []
+
+        def write_manifest(staging: _Dir, staged: list[_Staged]) -> None:
+            seen.append(_dacl(staging.path))
+            real_write_manifest(staging, staged)
+
+        with (
+            _patched(service_client, {"https://storage/a": b"new-a"}),
+            patch.object(_download, "_write_manifest", write_manifest),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        (staging,) = seen
+        assert staging == "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+        assert (out / "a.json").read_bytes() == b"new-a"
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        assert "WD" not in _dacl(out / "a.json")

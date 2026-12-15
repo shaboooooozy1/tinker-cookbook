@@ -94,6 +94,11 @@ _ACL_ENTRY_LIMIT_INHERIT = 1 << 7
 _ACL_ENTRY_ONLY_INHERIT = 1 << 8
 # The flag of a statfs on macOS for a filesystem stored on this machine (sys/mount.h).
 _MNT_LOCAL = 0x1000
+# The ACL that os.mkdir gives a directory made with mode 0o700 on Windows from Python
+# 3.11.10 and 3.12.4 on (gh-118486), in SDDL: protected from inheriting its parent's
+# entries (P), and letting in only SYSTEM, Administrators and its owner (OWNER RIGHTS),
+# entries that what is made in it inherits (OICI).
+_PRIVATE_DIRECTORY_SDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
 
 
 def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) -> str:
@@ -145,11 +150,16 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     its own. On macOS, the download is refused where *output_dir*'s ACL has entries that
     files made in it inherit but a directory made in it would not pass on to its files
     (file_inherit without directory_inherit, or limit_inherit), as the files staged would
-    not get them. If the process is killed while files are moved into place, *output_dir*
-    can be left with some new files, some original ones and some missing: the originals
-    stay in the staging directory, whose ``manifest.json`` says which file each one is,
-    and the next download into the same *output_dir* logs a warning naming it (if it can
-    list *output_dir*).
+    not get them. On Windows, the staging directory is made private as os.mkdir makes a
+    directory with mode 0o700 from Python 3.11.10 and 3.12.4 on (the download does the
+    same on earlier versions, where os.mkdir ignores the mode): its ACL does not inherit
+    *output_dir*'s entries and lets in only its owner, SYSTEM and Administrators, and the
+    files staged get those entries instead of the ones a file made in *output_dir* gets.
+    If the process is killed while files are moved into place, *output_dir* can be left
+    with some new files, some original ones and some missing: the originals stay in the
+    staging directory, whose ``manifest.json`` says which file each one is, and the next
+    download into the same *output_dir* logs a warning naming it (if it can list
+    *output_dir*).
 
     *output_dir* and the directories above it are trusted: a symlink in that path is
     followed. Inside it, the download checks that each directory it writes into is the
@@ -1055,6 +1065,62 @@ def _macos_statfs(fd: int) -> _MacStatFs | None:
         return None
 
 
+def _mkdir_ignores_private_mode(platform: str, version: tuple[int, ...]) -> bool:
+    """Whether os.mkdir(path, 0o700) on *platform* under Python *version* leaves the new
+    directory with the entries it inherits from its parent's ACL instead of making it
+    private: on Windows before Python 3.11.10 and 3.12.4."""
+    return platform == "win32" and (version < (3, 11, 10) or (3, 12) <= version < (3, 12, 4))
+
+
+def _mkdir_private_on_windows(path: str | Path) -> None:
+    """Make the directory *path* on Windows with the ACL os.mkdir gives one made with mode
+    0o700 from Python 3.11.10 and 3.12.4 on (see _PRIVATE_DIRECTORY_SDDL), as it does.
+
+    Earlier, os.mkdir ignores the mode there, and the directory gets the entries of its
+    parent's ACL that directories inherit, which can let in users who cannot change the
+    parent (one that applies only to what is made in it, say).
+    """
+    from ctypes import wintypes
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = (
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        )
+
+    # Looked up at run time: they exist only on Windows.
+    windll, last_error, win_error = (
+        getattr(ctypes, name) for name in ("WinDLL", "get_last_error", "WinError")
+    )
+    advapi32 = windll("advapi32", use_last_error=True)
+    kernel32 = windll("kernel32", use_last_error=True)
+    convert = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.ULONG),
+    )
+    convert.restype = wintypes.BOOL
+    create = kernel32.CreateDirectoryW
+    create.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes))
+    create.restype = wintypes.BOOL
+    local_free = kernel32.LocalFree
+    local_free.argtypes = (wintypes.HLOCAL,)
+    local_free.restype = wintypes.HLOCAL
+    descriptor = wintypes.LPVOID()
+    # 1: SDDL_REVISION_1.
+    if not convert(_PRIVATE_DIRECTORY_SDDL, 1, ctypes.byref(descriptor), None):
+        raise win_error(last_error())
+    try:
+        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        if not create(os.fspath(path), ctypes.byref(attributes)):
+            raise win_error(last_error())
+    finally:
+        local_free(descriptor)
+
+
 def _default_acl(fd: int | None) -> bytes | None:
     """The POSIX default ACL of the directory *fd*: b"" if it has none, None if unknown.
 
@@ -1632,12 +1698,22 @@ class _Dir:
         # not tell the directory from one another process made. So C code notes it:
         # list.extend appends what mkdir, called through map, returns before control comes
         # back to Python code. Once noted, the directory there is taken to be the one just
-        # made.
+        # made. (Not where it is made private on Windows by _mkdir_private_on_windows,
+        # which is Python code: an interrupt as that returns can leave the directory.)
+        mkdir: Callable[[str | Path], None] = functools.partial(
+            os.mkdir, mode=mode, dir_fd=self._fd
+        )
+        if (
+            mode == 0o700
+            and self._fd is None
+            and _mkdir_ignores_private_mode(sys.platform, tuple(sys.version_info[:3]))
+        ):
+            mkdir = _mkdir_private_on_windows
         made: list[None] = []
         try:
             with _named(self.path / name):
                 path = name if self._fd is not None else self.path / name
-                made.extend(map(functools.partial(os.mkdir, mode=mode, dir_fd=self._fd), [path]))
+                made.extend(map(mkdir, [path]))
         except BaseException:
             if made:
                 with contextlib.suppress(OSError):
