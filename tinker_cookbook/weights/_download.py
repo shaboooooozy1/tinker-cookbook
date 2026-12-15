@@ -526,6 +526,27 @@ def _check_destinations(
             lambda entry: directory.joinpath(entry).stat(follow_symlinks=False),
         )
 
+    def look_up(rel: tuple[str, ...]) -> tuple[os.stat_result | None, bool]:
+        """The entry the name *rel* finds (None if none), and whether its directory lists
+        it (see lists).
+
+        Listed afresh before an entry is taken not to be listed: it may have been made
+        since. And looked up again before each listing: this check comes before
+        downloads take turns, and another download of the checkpoint moving its files
+        in moves each original aside, then its own file in, so the entry may have gone
+        since, or been replaced (which the listing shows).
+        """
+        path = base.joinpath(*rel)
+        found: os.stat_result | None = None
+        for attempt in range(3):
+            try:
+                found = path.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                return None, True
+            if lists(rel, found, again=attempt > 0):
+                return found, True
+        return found, False
+
     for name, rel in destinations.items():
         if rel in parents:
             raise WeightsDownloadError(
@@ -534,12 +555,10 @@ def _check_destinations(
             )
         for depth in range(1, len(rel) + 1):
             path = base.joinpath(*rel[:depth])
-            try:
-                found = path.stat(follow_symlinks=False)
-            except FileNotFoundError:
+            found, listed = look_up(rel[:depth])
+            if found is None:
                 break
-            # Listed afresh before refusing: the entry may have been made since.
-            if not lists(rel[:depth], found) and not lists(rel[:depth], found, again=True):
+            if not listed:
                 # Found, but its directory does not list it by that name: another name
                 # for one of the entries there, which a checkpoint must not reach by it
                 # (or one a network filesystem's cached listing does not show yet).
@@ -1189,8 +1208,9 @@ class _Dir:
                         f"Cannot stage the download in {self.path}: its ACL has entries "
                         "that files made in it inherit but a directory made in it does not "
                         "pass on to its files (file_inherit without directory_inherit, or "
-                        f"limit_inherit), so the files staged in {staging.path} would not "
-                        "get them. Choose an output directory without such entries."
+                        "limit_inherit), or it could not be read to rule them out. Files "
+                        "staged in a directory made there would not get such entries. "
+                        "Choose an output directory without them."
                     )
                 if _others_can_change(staging):
                     self._check_as_open_as(staging)
@@ -1243,11 +1263,14 @@ class _Dir:
         replacers = found.st_mode & (0o200 if found.st_mode & stat.S_ISVTX else 0o222)
         if not needed & ~replacers:
             return
+        applies = (
+            ", and entries of its ACL still apply to it (or the ACL cannot be read)" if acl else ""
+        )
         raise WeightsDownloadError(
             f"Cannot stage the download in {self.path}: the filesystem does not let the "
             f"staging directory {staging.path} be made private (it stays "
             f"{stat.S_IMODE(staging_found.st_mode):04o}, owner {staging_found.st_uid}, group "
-            f"{staging_found.st_gid}{', and entries of its ACL still apply to it' if acl else ''}"
+            f"{staging_found.st_gid}{applies}"
             "), so others who can reach it could change the files moved through it, which "
             f"{self.path} ({stat.S_IMODE(found.st_mode):04o}, owner {found.st_uid}, group "
             f"{found.st_gid}) does not let them replace. Choose an output directory that only "

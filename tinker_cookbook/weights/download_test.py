@@ -1061,8 +1061,8 @@ class TestExternalWeights:
         errors: dict[str, BaseException] = {}
 
         def after(step: str) -> None:
-            # Generous: a filesystem can stall renames for seconds under load (btrfs
-            # committing to a busy disk). A step that never comes still fails the test.
+            # Generous, so that a busy machine does not fail the test, only a step that
+            # never comes.
             assert steps[step].wait(60), step
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
@@ -1169,8 +1169,8 @@ class TestExternalWeights:
             return listed
 
         def after(step: str) -> None:
-            # Generous: a filesystem can stall renames for seconds under load (btrfs
-            # committing to a busy disk). A step that never comes still fails the test.
+            # Generous, so that a busy machine does not fail the test, only a step that
+            # never comes.
             assert steps[step].wait(60), step
 
         def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
@@ -1277,8 +1277,8 @@ class TestExternalWeights:
         errors: dict[str, BaseException] = {}
 
         def after(*names: str) -> None:
-            # Generous: a filesystem can stall renames for seconds under load (btrfs
-            # committing to a busy disk). A step that never comes still fails the test.
+            # Generous, so that a busy machine does not fail the test, only a step that
+            # never comes.
             for step in names:
                 assert steps[step].wait(60), step
 
@@ -1825,8 +1825,9 @@ class TestExternalWeights:
     def test_a_name_its_directory_does_not_list_is_refused_when_it_cannot_be_listed_again(
         self, tmp_path: Path, alias: str, victim: str
     ):
-        # Listed afresh before refusing, the directory cannot be listed this time, nor
-        # when tried once more (an SMB session dropped, say): what it listed before holds.
+        # Listed afresh before refusing (twice, each after the name is looked up again),
+        # the directory cannot be listed, nor when tried once more (an SMB session
+        # dropped, say): what it listed before holds.
         (tmp_path / victim).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / victim).write_bytes(b"theirs")
         where = (tmp_path / alias).parent
@@ -1849,7 +1850,7 @@ class TestExternalWeights:
             with pytest.raises(WeightsDownloadError, match="does not list it under that name"):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
-        assert listed.count(where) == 3
+        assert listed.count(where) == 5
         urlopen.assert_not_called()
         assert (tmp_path / victim).read_bytes() == b"theirs"
         assert not (tmp_path / "a.json").exists()
@@ -1886,12 +1887,60 @@ class TestExternalWeights:
             with pytest.raises(WeightsDownloadError, match=refused):
                 download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
-        # Once more when it fails, and, listed, once more before refusing.
-        assert listed.count(tmp_path) == (3 if fails == "once" else 2)
+        # Once more when it fails, and, listed, twice more before refusing.
+        assert listed.count(tmp_path) == (4 if fails == "once" else 2)
         urlopen.assert_not_called()
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
             "training_notes.txt": b"theirs"
         }
+
+    @pytest.mark.parametrize(
+        "moves",
+        [["aside"], ["aside", "in"], ["aside", "in", "aside"]],
+        ids=["aside", "aside-then-in", "aside-in-aside"],
+    )
+    def test_a_destination_another_download_moves_aside_as_it_is_checked_is_not_refused(
+        self, tmp_path: Path, moves: list[str]
+    ):
+        # Another download of the checkpoint, moving its files in (before this one takes
+        # its turn), moves a.json aside after this one has found it and before it lists
+        # its directory, then its own a.json in, and so on: the name is looked up again
+        # before each listing, and the download goes ahead with what it finds then.
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "a.json").write_bytes(b"old")
+        aside = tmp_path / "aside"
+        aside.mkdir()
+        real_list_numbered = _download._list_numbered
+        left = list(moves)
+
+        def move() -> None:
+            step = left.pop(0)
+            if step == "aside":
+                (out / "a.json").rename(aside / f"a-{len(left)}.json")
+            else:
+                (aside / f"theirs-{len(left)}.json").write_bytes(b"theirs")
+                (aside / f"theirs-{len(left)}.json").rename(out / "a.json")
+
+        def list_numbered(directory: Any) -> Any:
+            if isinstance(directory, Path) and directory == out and left:
+                move()  # After this download's lookup of a.json, before the listing.
+                listed = real_list_numbered(directory)
+                if left and left[0] == "in":
+                    move()  # Before its next lookup.
+                return listed
+            return real_list_numbered(directory)
+
+        service_client, _, _ = _clients(_urls_response({"a.json": "https://storage/a"}))
+        with (
+            _patched(service_client, {"https://storage/a": b"new"}),
+            patch.object(_download, "_list_numbered", list_numbered),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
+
+        assert not left
+        assert [p.name for p in out.iterdir()] == ["a.json"]
+        assert (out / "a.json").read_bytes() == b"new"
 
     @pytest.mark.parametrize(
         ("alias", "victim", "other"),
@@ -4826,7 +4875,11 @@ class TestExternalWeights:
             _on_macos(acls),
         ):
             if refused:
-                with pytest.raises(WeightsDownloadError, match="would not get them"):
+                with pytest.raises(
+                    WeightsDownloadError,
+                    match=r"or it could not be read to rule them out\. Files staged in a "
+                    "directory made there would not get such entries",
+                ):
                     download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
                 urlopen.assert_not_called()
             else:
@@ -4925,7 +4978,10 @@ class TestExternalWeights:
             not_kept if kept else nullcontext(),
         ):
             if refused:
-                with pytest.raises(WeightsDownloadError, match="entries of its ACL still apply"):
+                with pytest.raises(
+                    WeightsDownloadError,
+                    match=r"entries of its ACL still apply to it \(or the ACL cannot be read\)",
+                ):
                     download(tinker_path=EXTERNAL_PATH, output_dir=str(out))
                 urlopen.assert_not_called()
             else:
