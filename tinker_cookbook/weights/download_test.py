@@ -10656,16 +10656,24 @@ def test_a_failed_move_in_whose_lookup_fails_does_not_remove_another_downloads_f
         assert message.endswith("Files already there were restored."), message
 
 
-@pytest.mark.parametrize("listed_later", [False, True], ids=["never-listed", "listed-later"])
+@pytest.mark.parametrize(
+    ("listed_later", "with_original"),
+    [(False, False), (True, False), (True, True)],
+    ids=["never-listed", "listed-later", "replacing"],
+)
 def test_a_failed_move_in_whose_destination_cannot_be_looked_up_is_not_said_left(
-    tmp_path: Path, file_ops_mode: bool, listed_later: bool
+    tmp_path: Path, file_ops_mode: bool, listed_later: bool, with_original: bool
 ) -> None:
     # The rename moving a.json in fails without taking effect; with descriptors, staging
     # cannot be listed then; and a.json cannot be looked up, just after the move or by
     # the rollback. Nothing is there: the message does not say a new file could not be
     # removed from it, nor that what was there looked like one. If staging can be
     # listed by the rollback, it still holds the staged file, which tells the move did
-    # not take effect: a.json is not named at all.
+    # not take effect: a.json is not named at all. Unless an original was moved aside
+    # from a.json: it cannot be moved back to a destination that cannot be looked up,
+    # so it is named as kept in staging, not said to be restored.
+    if with_original:
+        (tmp_path / "a.json").write_bytes(b"old-a")
     urls = {"a.json": "https://storage/a", "b.json": "https://storage/b"}
     service_client, _, _ = _clients(_urls_response(urls))
     real_move, real_listdir, real_lstat = _Dir.move, _Dir.listdir, _Dir.lstat
@@ -10708,10 +10716,18 @@ def test_a_failed_move_in_whose_destination_cannot_be_looked_up_is_not_said_left
         + ["lookup failed"] * 2
         + ["not listed"] * (not listed_later)
     )
-    assert list(tmp_path.iterdir()) == []
     message = str(raised.value)
     assert "could not be removed" not in message, message
     assert "looked like them" not in message, message
+    if with_original:
+        (staging,) = tmp_path.glob(".*.download")
+        assert list(tmp_path.iterdir()) == [staging]
+        assert (staging / "backup-0").read_bytes() == b"old-a"
+        assert message.endswith(
+            f"kept in {staging} (manifest.json there lists them): a.json as backup-0" + _TO_FINISH
+        ), message
+        return
+    assert list(tmp_path.iterdir()) == []
     if listed_later:
         assert message.endswith("Files already there were restored."), message
     else:
