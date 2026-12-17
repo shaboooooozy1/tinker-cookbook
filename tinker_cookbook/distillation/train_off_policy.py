@@ -296,6 +296,8 @@ class _CompositeSupervisedDataset:
                 self._counts.append(remaining)
             else:
                 count = max(1, round(batch_size * w / total_weight))
+                # Leave one slot for each later domain, so no count goes negative.
+                count = min(count, remaining - (len(weights) - 1 - i))
                 self._counts.append(count)
                 remaining -= count
 
