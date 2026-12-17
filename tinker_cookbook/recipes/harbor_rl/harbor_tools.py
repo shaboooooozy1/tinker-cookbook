@@ -98,7 +98,8 @@ class HarborReward:
         for file_path in self.tests_dir.rglob("*"):
             if not file_path.is_file():
                 continue
-            content = file_path.read_text()
+            # Bytes, so binary fixtures (images, archives) upload unchanged.
+            content = file_path.read_bytes()
             target = f"/tests/{file_path.relative_to(self.tests_dir)}"
             await self.sandbox.write_file(target, content, executable=(file_path.suffix == ".sh"))
 
