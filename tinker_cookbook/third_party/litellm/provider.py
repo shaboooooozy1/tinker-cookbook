@@ -28,9 +28,9 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Union
+from typing import Any, Union, cast
 
 import httpx
 import tinker
@@ -204,7 +204,18 @@ def _sampling_result_to_chat_completion_dict(result: _SamplingResult) -> dict[st
     }
 
 
-def _extract_sampling_params(optional_params: dict[str, Any]) -> dict[str, Any]:
+def _require_base_model(litellm_params: Mapping[str, object] | None, call: str) -> str:
+    """Return the ``base_model`` LiteLLM passed through, or explain how to pass it."""
+    base_model = (litellm_params or {}).get("base_model")
+    if not isinstance(base_model, str) or not base_model:
+        raise ValueError(
+            "base_model is required for the Tinker provider. "
+            f"Pass it as: {call}(..., base_model='Qwen/Qwen3-4B-Instruct-2507')"
+        )
+    return base_model
+
+
+def _extract_sampling_params(optional_params: Mapping[str, Any]) -> dict[str, Any]:
     """Extract Tinker-compatible sampling parameters from LiteLLM optional_params."""
     params: dict[str, Any] = {}
     if "temperature" in optional_params:
@@ -372,15 +383,15 @@ class TinkerLiteLLMProvider(CustomLLM):
     async def acompletion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
         print_verbose: Callable,
         encoding,
         api_key,
         logging_obj,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         acompletion=None,
         litellm_params=None,
         logger_fn=None,
@@ -388,12 +399,7 @@ class TinkerLiteLLMProvider(CustomLLM):
         timeout: Union[float, httpx.Timeout] | None = None,
         client=None,
     ) -> ModelResponse:
-        base_model: str = (litellm_params or {}).get("base_model", "")
-        if not base_model:
-            raise ValueError(
-                "base_model is required for the Tinker provider. "
-                "Pass it as: litellm.acompletion(..., base_model='Qwen/Qwen3-4B-Instruct-2507')"
-            )
+        base_model = _require_base_model(litellm_params, "litellm.acompletion")
 
         bundle = self._get_or_create_client(base_model)
         sampling_params = _extract_sampling_params(optional_params)
@@ -402,8 +408,8 @@ class TinkerLiteLLMProvider(CustomLLM):
             result = await _sample_chat_completion(
                 sampling_client=bundle.sampling_client,
                 renderer=bundle.renderer,
-                messages=messages,
-                tools=optional_params.get("tools"),
+                messages=cast(list[dict[str, Any]], list(messages)),
+                tools=cast(list[dict[str, Any]] | None, optional_params.get("tools")),
                 model_name=model,
                 **sampling_params,
             )
@@ -415,15 +421,15 @@ class TinkerLiteLLMProvider(CustomLLM):
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
         print_verbose: Callable,
         encoding,
         api_key,
         logging_obj,
-        optional_params: dict,
+        optional_params: Mapping[str, object],
         acompletion=None,
         litellm_params=None,
         logger_fn=None,
@@ -431,12 +437,7 @@ class TinkerLiteLLMProvider(CustomLLM):
         timeout: Union[float, httpx.Timeout] | None = None,
         client=None,
     ) -> ModelResponse:
-        base_model: str = (litellm_params or {}).get("base_model", "")
-        if not base_model:
-            raise ValueError(
-                "base_model is required for the Tinker provider. "
-                "Pass it as: litellm.completion(..., base_model='Qwen/Qwen3-4B-Instruct-2507')"
-            )
+        base_model = _require_base_model(litellm_params, "litellm.completion")
 
         bundle = self._get_or_create_client(base_model)
         sampling_params = _extract_sampling_params(optional_params)
@@ -444,8 +445,8 @@ class TinkerLiteLLMProvider(CustomLLM):
         coro = _sample_chat_completion(
             sampling_client=bundle.sampling_client,
             renderer=bundle.renderer,
-            messages=messages,
-            tools=optional_params.get("tools"),
+            messages=cast(list[dict[str, Any]], list(messages)),
+            tools=cast(list[dict[str, Any]] | None, optional_params.get("tools")),
             model_name=model,
             **sampling_params,
         )

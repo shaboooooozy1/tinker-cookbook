@@ -54,10 +54,15 @@ jobs:
         run: uv venv && uv sync --all-extras
 
       - name: pin transformers
-        run: uv pip install transformers==${{ matrix.transformers-version }}
+        run: |
+          pins=("transformers==${{ matrix.transformers-version }}")
+          # datasets 5.x needs huggingface_hub>=1.31, which transformers 4.x does not allow.
+          if [[ "${{ matrix.transformers-version }}" == 4.* ]]; then pins+=("datasets<5"); fi
+          uv pip install "${pins[@]}"
 
       - name: run test
-        run: uv run pytest tests/weights/${{ matrix.test }}.py -v --timeout=120
+        # --no-sync keeps the pinned versions; a plain `uv run` re-syncs and undoes the pin.
+        run: uv run --no-sync pytest tests/weights/${{ matrix.test }}.py -v --timeout=120
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           TINKER_API_KEY: ${{ secrets.TINKER_API_KEY }}

@@ -52,12 +52,12 @@ sampling_client.sample(...)
 
 See [tinker_cookbook/recipes/sl_loop.py](tinker_cookbook/recipes/sl_loop.py) and [tinker_cookbook/recipes/rl_loop.py](tinker_cookbook/recipes/rl_loop.py) for minimal examples of using these primitives to fine-tune LLMs.
 
-To download the weights of any model:
+To download the weights of any model (or run `tinker checkpoint download <tinker_path>`):
 ```python
-rest_client = service_client.create_rest_client()
-future = rest_client.get_checkpoint_archive_url_from_tinker_path(sampling_client.model_path)
-with open(f"model-checkpoint.tar.gz", "wb") as f:
-    f.write(future.result())
+from tinker_cookbook import weights
+
+sampler_path = training_client.save_weights_for_sampler(name="final").result().path
+weights.download(tinker_path=sampler_path, output_dir="./model-checkpoint")
 ```
 
 ### Tinker Cookbook

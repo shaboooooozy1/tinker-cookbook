@@ -405,6 +405,27 @@ class TestTinkerLiteLLMProvider:
                 litellm_params={},
             )
 
+    @pytest.mark.parametrize("base_model", [123, None, ""])
+    def test_completion_rejects_a_non_string_base_model(self, base_model: object) -> None:
+        from tinker_cookbook.third_party.litellm.provider import TinkerLiteLLMProvider
+
+        provider = TinkerLiteLLMProvider()
+
+        with pytest.raises(ValueError, match=r"base_model is required.*litellm\.completion"):
+            provider.completion(
+                model="tinker/test",
+                messages=[],
+                api_base="",
+                custom_prompt_dict={},
+                model_response=MagicMock(),
+                print_verbose=print,
+                encoding=None,
+                api_key=None,
+                logging_obj=MagicMock(),
+                optional_params={},
+                litellm_params={"base_model": base_model},
+            )
+
     @pytest.mark.asyncio
     async def test_acompletion_basic(self) -> None:
         from tinker_cookbook.third_party.litellm.provider import (

@@ -13,7 +13,6 @@ In this script, datums_D has size P*G (one datum per rollout).
 
 import logging
 import time
-from concurrent.futures import Future
 
 import chz
 import datasets
@@ -149,7 +148,7 @@ def main(config: Config):
 
         datums_D: list[types.Datum] = []
         rewards_P: list[float] = []
-        futures_P: list[Future[types.SampleResponse]] = []
+        futures_P: list[tinker.APIFuture[types.SampleResponse]] = []
         prompts_P: list[types.ModelInput] = []
         for question in batch_rows["question"]:
             convo = [

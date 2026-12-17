@@ -29,9 +29,70 @@ jobs:
         run: uv venv && uv sync --all-extras
 
       - name: pin transformers
-        run: uv pip install transformers==${{ matrix.transformers-version }}
+        run: |
+          pins=("transformers==${{ matrix.transformers-version }}")
+          # datasets 5.x needs huggingface_hub>=1.31, which transformers 4.x does not allow.
+          if [[ "${{ matrix.transformers-version }}" == 4.* ]]; then pins+=("datasets<5"); fi
+          uv pip install "${pins[@]}"
 
       - name: pytest (unit)
-        run: uv run pytest tinker_cookbook/
+        # --no-sync keeps the pinned versions; a plain `uv run` re-syncs and undoes the pin.
+        run: uv run --no-sync pytest tinker_cookbook/
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+  download-macos:
+    # On macOS, the weights download reads and changes ACLs and reads the filesystem
+    # type through the C library; on Linux the tests can only fake those calls.
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    name: test (weights download, macOS)
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: venv
+        run: uv venv && uv sync --extra dev
+
+      - name: pytest (download, the macOS calls themselves)
+        run: uv run --no-sync pytest tinker_cookbook/weights/download_test.py -k TestOnMacOS -v
+
+      - name: pytest (download, the rest)
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync pytest tinker_cookbook/weights/download_test.py -k "not TestOnMacOS"
+
+  download-windows:
+    # On Windows, the weights download makes its staging directory private through the
+    # Windows API where os.mkdir ignores the mode (Python before 3.11.10 and 3.12.4); only
+    # the tests of that run here, as the rest of the download tests assume POSIX.
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11.9", "3.13"]
+
+    name: test (weights download, Windows, Python ${{ matrix.python-version }})
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: venv
+        run: uv venv --python ${{ matrix.python-version }} && uv sync --extra dev
+
+      - name: pytest (download, the Windows calls themselves)
+        run: uv run --no-sync pytest tinker_cookbook/weights/download_test.py -k TestOnWindows -v

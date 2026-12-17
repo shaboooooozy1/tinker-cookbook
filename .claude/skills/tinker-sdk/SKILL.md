@@ -165,8 +165,9 @@ rest.unpublish_checkpoint_from_tinker_path(tinker_path="tinker://...")  # Make p
 # Checkpoint TTL
 rest.set_checkpoint_ttl_from_tinker_path(tinker_path="tinker://...", ttl_seconds=86400)
 
-# Download URL
-url_resp = rest.get_checkpoint_archive_url_from_tinker_path(tinker_path="tinker://...")
+# Download URLs of an external weights checkpoint (to download any checkpoint, use
+# tinker_cookbook.weights.download; see the /weights skill)
+urls_resp = rest.get_external_weights_urls(tinker_path="tinker://...").result()
 
 # Checkpoint metadata
 info = rest.get_weights_info_by_tinker_path(tinker_path="tinker://...")
