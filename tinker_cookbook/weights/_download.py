@@ -123,10 +123,11 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     as another (eight characters at most before the last dot and three at most after it,
     such as ``README.md``), and it finds the only entry there of that mode, size, link
     count and times). Where the filesystem ignores case, names of a checkpoint that
-    differ only in case are one name: of two files, the one moved in last is kept (or,
-    if their names have the shape of 8.3 names and the filesystem lists no inode
-    numbers, the download fails), and of two directories it is to make, or a file and a
-    directory, the second cannot be made, and it fails.
+    differ only in case are one name: two files whose paths differ only in case make the
+    download fail (the second finds the file it has just moved in for the first), as
+    does a directory it is to make beside a file or directory it has just moved in or
+    made by a name that differs only in case (it cannot be made). A directory that
+    already exists is one under every spelling of its name.
 
     Files are staged in a hidden ``.<random>.download`` directory inside *output_dir*
     and moved into place only once all of them have downloaded, and all together: if the
@@ -164,38 +165,52 @@ def download(*, tinker_path: str, output_dir: str, base_url: str | None = None) 
     *output_dir* and the directories above it are trusted: a symlink in that path is
     followed. Inside it, the download checks that each directory it writes into is the
     one it saw when it started, and that the entry a file replaces, if any, is listed
-    under that name just before it is replaced (as one another download of the
-    checkpoint makes is), so changes another user makes there while it runs make it fail
-    rather than write elsewhere or replace a file the name is only another name for
-    (unless made in the instant between that check and the move). Overlapping downloads
-    into one *output_dir* move their files in one at a time on one machine (not on
-    Windows, nor where *output_dir* cannot be read; each waits a minute at most for the
-    others), but can fail when the checkpoint has subdirectories, when they run on
-    different machines, or on an SMB share that does not keep the case of names, and
-    those of different checkpoints can leave files of both. Changes made before it starts, such
-    as renaming one of your subdirectories to a name the checkpoint writes into, cannot
-    be told apart from your own layout: prefer an *output_dir* only you can write. On a
-    filesystem with fixed modes, where the staging directory cannot be made private, the
-    download is refused unless everyone who could change it can already rename and
-    replace the entries of *output_dir*, and everyone who could enter it can enter each
-    directory in *output_dir* that files go into.
-    So it is on macOS where the entries of an ACL that the staging directory inherits
-    from *output_dir* (which apply whatever its mode) cannot be made inherit-only,
-    applying just to the files made in it, or are left as they are because a server
-    decides access (an SMB share whose ACLs the Mac shows): only modes being compared,
-    each class of other users whose mode bits let them enter *output_dir* must then be
-    let write to it too, and it must not be sticky if anyone but its owner can enter it
-    (as with 0700, 0770 or 0777). Nor is it looked at whom the ACLs of *output_dir* and the
-    directories in it let in: a user they let search *output_dir*, but not a
-    directory files go into, can read the originals moved aside from it through the
-    staging directory, as far as each file's own mode (or, on a share, its own ACL) lets
-    them; and one they let search *output_dir* but not replace its entries, whom an entry
-    the staging directory inherits lets change the staging directory, can change the
-    files moved through it into *output_dir*. Where entries of the staging directory's
-    ACL apply on an SMB share (or on a filesystem macOS cannot tell), the owner
-    *output_dir* shows is not counted among those who can search it (the Mac shows the
-    user who mounted the share as the owner unless the server says otherwise), so a user
-    who does own it on the server can read those originals too.
+    under that name as the files are moved in (as one another download of the checkpoint
+    makes is). A directory is listed as the first file that replaces an entry there goes
+    in, and again for each later one unless that listing showed the entry under its
+    name, with its inode number, the entry's inode number and change time are as they
+    were when the download started, that time being earlier than the one the staging
+    directory's manifest, written just before the files are moved in, was given (making
+    or removing another name for the entry changes its change time, as renaming it does
+    on most filesystems, and an entry made later gets one no earlier than the
+    manifest's), and the directory is on a filesystem stored on this machine (ext4, XFS,
+    Btrfs, tmpfs, F2FS, ZFS, bcachefs or overlayfs on Linux; APFS or HFS+ on macOS).
+    Elsewhere it is listed for each: on Windows, where Python gives no change time;
+    where a filesystem lists no inode numbers; on a network filesystem, whose client can
+    answer a lookup with what it was told a while before (cifs gives what a listing got
+    for a second, by default), or a FUSE one, whose kernel module can too; and on any
+    other (FAT, exFAT or NTFS, say). So changes another user makes there while it runs
+    make it fail rather than write elsewhere or replace a file the name is only another
+    name for (unless made in the instant between the last check of the entry a file
+    replaces and the move, or, on a filesystem where renaming a file does not change its
+    change time, a rename). Overlapping downloads into one *output_dir* move their files
+    in one at a time on one machine (not on Windows, nor where *output_dir* cannot be
+    read; each waits a minute at most for the others), but can fail when the checkpoint
+    has subdirectories, when they run on different machines, or on an SMB share that
+    does not keep the case of names, and those of different checkpoints can leave files
+    of both. Changes made before it starts, such as renaming one of your subdirectories
+    to a name the checkpoint writes into, cannot be told apart from your own layout:
+    prefer an *output_dir* only you can write. On a filesystem with fixed modes, where
+    the staging directory cannot be made private, the download is refused unless
+    everyone who could change it can already rename and replace the entries of
+    *output_dir*, and everyone who could enter it can enter each directory in
+    *output_dir* that files go into. So it is on macOS where the entries of an ACL that
+    the staging directory inherits from *output_dir* (which apply whatever its mode)
+    cannot be made inherit-only, applying just to the files made in it, or are left as
+    they are because a server decides access (an SMB share whose ACLs the Mac shows):
+    only modes being compared, each class of other users whose mode bits let them enter
+    *output_dir* must then be let write to it too, and it must not be sticky if anyone
+    but its owner can enter it (as with 0700, 0770 or 0777). Nor is it looked at whom
+    the ACLs of *output_dir* and the directories in it let in: a user they let search
+    *output_dir*, but not a directory files go into, can read the originals moved aside
+    from it through the staging directory, as far as each file's own mode (or, on a
+    share, its own ACL) lets them; and one they let search *output_dir* but not replace
+    its entries, whom an entry the staging directory inherits lets change the staging
+    directory, can change the files moved through it into *output_dir*. Where entries of
+    the staging directory's ACL apply on an SMB share (or on a filesystem macOS cannot
+    tell), the owner *output_dir* shows is not counted among those who can search it
+    (the Mac shows the user who mounted the share as the owner unless the server says
+    otherwise), so a user who does own it on the server can read those originals too.
 
     Args:
         tinker_path: Tinker checkpoint path, e.g.
@@ -400,7 +415,13 @@ def _download_external_weights(
                             f"File {name!r} is no longer listed for {tinker_path!r}; "
                             "try downloading again."
                         )
-                    file = _Staged(rel, f"file-{i}", f"backup-{i}", rel in found_files)
+                    file = _Staged(
+                        rel,
+                        f"file-{i}",
+                        f"backup-{i}",
+                        existed=rel in found_files,
+                        checked=found_files.get(rel),
+                    )
                     file.identity = _download_file(
                         url, staging, file.name, name, on_progress=on_progress
                     )
@@ -438,7 +459,9 @@ _Listing = tuple[dict[str, int | None] | None, set[tuple[int, int]]]
 def _check_destinations(
     base: Path, names: Iterable[str]
 ) -> tuple[
-    dict[str, tuple[str, ...]], dict[tuple[str, ...], tuple[int, int]], set[tuple[str, ...]]
+    dict[str, tuple[str, ...]],
+    dict[tuple[str, ...], tuple[int, int]],
+    dict[tuple[str, ...], tuple[int, int] | None],
 ]:
     """Map each checkpoint file name to its path parts under *base*, refusing unsafe ones.
 
@@ -446,7 +469,8 @@ def _check_destinations(
     file goes. Everything that would make the download fail once all files are fetched
     is refused here, before any file is fetched. Also returns (st_dev, st_ino) of each
     directory under *base* that a file goes into and that already exists, and the path
-    parts of each file that already exists.
+    parts of each file that already exists, with what _change_key gives for the entry
+    found there, listed under its name.
     """
     destinations: dict[str, tuple[str, ...]] = {}
     listed_as: dict[tuple[str, ...], str] = {}
@@ -495,7 +519,7 @@ def _check_destinations(
     parents = {rel[:depth] for rel in destinations.values() for depth in range(1, len(rel))}
     base_device = base.stat().st_dev if base.is_dir() else None
     found_dirs: dict[tuple[str, ...], tuple[int, int]] = {}
-    found_files: set[tuple[str, ...]] = set()
+    found_files: dict[tuple[str, ...], tuple[int, int] | None] = {}
     listings: dict[tuple[str, ...], _Listing] = {}
 
     def listing(rel: tuple[str, ...], *, again: bool = False) -> _Listing:
@@ -602,7 +626,7 @@ def _check_destinations(
                         f"Cannot download {name!r}: {path} is a directory. "
                         "Move it away or choose another output directory."
                     )
-                found_files.add(rel)
+                found_files[rel] = _change_key(found)
             elif _is_link(found):
                 raise WeightsDownloadError(
                     f"Cannot download {name!r}: {path} is a symlink or junction, and files "
@@ -864,6 +888,62 @@ def _warn_about_leftover_staging(root: _Dir) -> None:
 
 def _identity(found: os.stat_result | None) -> tuple[int, int] | None:
     return None if found is None else (found.st_dev, found.st_ino)
+
+
+# Whether st_ctime is the time an entry last changed, which linking or unlinking it
+# sets (POSIX), as renaming it does on most filesystems (see _change_key); on Windows,
+# Python gives its creation time instead.
+_CTIME_CHANGES = sys.platform != "win32"
+# Linux filesystems stored on this machine, by statfs f_type (linux/magic.h): ext2-4,
+# XFS, Btrfs, tmpfs, F2FS, ZFS, bcachefs and overlayfs.
+_LOCAL_FS_TYPES = frozenset(
+    (0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0xF2F52010, 0x2FC12FC1, 0xCA451A4E, 0x794C7630)
+)
+# macOS filesystems stored on this machine, by statfs f_fstypename, with MNT_LOCAL set.
+_LOCAL_FS_NAMES = frozenset((b"apfs", b"hfs"))
+
+
+def _change_key(found: os.stat_result) -> tuple[int, int] | None:
+    """*found*'s inode number and change time: an entry made since (even one given its
+    number once it is gone) has a later change time, and so has *found* once another
+    name for it is made or removed, or (on most filesystems) once it is renamed; or the
+    same, within one tick of a coarse clock (see _move_all). None where st_ctime is not
+    a change time."""
+    return (found.st_ino, found.st_ctime_ns) if _CTIME_CHANGES else None
+
+
+def _lookups_fresh(directory: Path | int) -> bool:
+    """Whether a lookup in *directory* (a path, or a descriptor) shows what is there now,
+    as the kernel keeps it: on a filesystem stored on this machine, as statfs tells (see
+    _LOCAL_FS_TYPES and _LOCAL_FS_NAMES). Not where a client keeps what a server said
+    for a while: cifs answers a lookup from the details a listing got, for a second by
+    default (actimeo), as NFS (actimeo) and FUSE (entry_timeout, attr_timeout) can, so
+    changes made on the server since go unseen. Nor where the filesystem cannot be told,
+    nor off Linux and macOS."""
+    if sys.platform == "darwin":
+        if not isinstance(directory, int):
+            return False
+        found = _macos_statfs(directory)
+        return (
+            found is not None
+            and bool(found.f_flags & _MNT_LOCAL)
+            and found.f_names in _LOCAL_FS_NAMES  # f_fstypename, NUL-terminated.
+        )
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        # struct statfs starts with f_type: a long, or an unsigned int on s390.
+        found = (ctypes.c_ulong * 64)()
+        if isinstance(directory, int):
+            failed = libc.fstatfs(directory, found)
+        else:
+            failed = libc.statfs(os.fsencode(directory), found)
+    except (OSError, AttributeError):
+        return False
+    size = 4 if os.uname().machine.startswith("s390") else ctypes.sizeof(ctypes.c_ulong)
+    fs_type = int.from_bytes(bytes(found)[:size], sys.byteorder) & 0xFFFFFFFF
+    return failed == 0 and fs_type in _LOCAL_FS_TYPES
 
 
 def _others_can_change(directory: _Dir) -> bool:
@@ -1626,19 +1706,46 @@ class _Dir:
             os.close(fd)
 
     def lists(
-        self, name: str, found: os.stat_result, *, existed: bool, own: Container[str] = ()
+        self,
+        name: str,
+        found: os.stat_result,
+        *,
+        existed: bool,
+        own: Container[str] = (),
+        known: dict[str, int | None] | None = None,
+        checked: tuple[int, int] | None = None,
     ) -> bool:
-        """Whether this directory, listed afresh as listdir does, lists the entry *name*
-        finds, *found* (see _lists_as, which *own* is passed to). If it cannot be listed
-        (see _list_numbered), whether an entry was there under *name* when the
-        destinations were checked (*existed*), as a directory that cannot be listed is
-        not checked then; False if listing it fails."""
+        """Whether this directory lists the entry *name* finds, *found*, as a listing of
+        it afresh (as listdir does) shows (see _lists_as, which *own* is passed to). If it
+        cannot be listed (see _list_numbered), whether an entry was there under *name*
+        when the destinations were checked (*existed*), as a directory that cannot be
+        listed is not checked then; False if listing it fails.
+
+        *known*, if given, holds what the last listing of this directory here listed
+        (each name with its inode number), and is updated when it is listed again. The
+        directory is not listed again where *known* lists *name* with *found*'s inode
+        number and *found* is unchanged since the destinations were checked
+        (_change_key gives *checked* for it, as it did then): listing it for each of n
+        files moved into it would read n² entries. (*checked* is given only where *found*
+        shows what is there now, see _lookups_fresh.)
+        """
+        if (
+            known is not None
+            and checked is not None
+            and found.st_ino != _UNKNOWN_INO
+            and known.get(name) == found.st_ino
+            and _change_key(found) == checked
+        ):
+            return True
         try:
             numbered = _list_numbered(self.path if self._fd is None else self._fd)
         except OSError:
             return False
         if numbered is None:
             return existed
+        if known is not None:
+            known.clear()
+            known.update(numbered)
         return _lists_as(numbered, name, found, self.lstat, own)
 
     def lstat(self, name: str) -> os.stat_result | None:
@@ -1765,6 +1872,9 @@ class _Tree:
         # The names (as read) that files have been moved to in each directory (by
         # _move_all).
         self.moved_to: dict[tuple[str, ...], set[str]] = {}
+        # Whether this filesystem reads two directories files were moved to as one (see
+        # moved_as_read), once both are there: told once for each pair.
+        self._read_as_one: dict[tuple[tuple[str, ...], tuple[str, ...]], bool] = {}
         self._held = {} if held is None else held
         # Least recently used first.
         self._open = {} if opened is None else opened
@@ -1903,7 +2013,8 @@ class _Tree:
         self, parent: _Dir, rel: tuple[str, ...], *, moved: bool = True
     ) -> _NamesCollide | None:
         """The error for *rel*, whose name finds an entry in *parent*, if this download
-        has just made a directory (or, if *moved*, moved a file) there by a name that
+        has just made a directory (or, if *moved*, moved a file) there (in *parent* under
+        any spelling this filesystem reads as its own, see read_as_one) by a name that
         differs only in case, and *parent*, listed afresh, lists only one entry by either
         name: the filesystem does not keep them apart. It may list that one as this
         download named it (exFAT) or in a case of its own, even as *rel* names it (an SMB
@@ -1913,9 +2024,9 @@ class _Tree:
         made = sorted(
             other[-1]
             for other in self._made
-            if other[:-1] == rel[:-1] and _as_read(other[-1]) == key
+            if _as_read(other[-1]) == key and self.read_as_one(other[:-1], rel[:-1])
         )
-        if made or (moved and key in self.moved_to.get(rel[:-1], ())):
+        if made or (moved and key in self.moved_as_read(rel[:-1])):
             try:
                 listed = [entry for entry in parent.listdir() if _as_read(entry) == key]
             except OSError:
@@ -1944,6 +2055,43 @@ class _Tree:
                 )
         return None
 
+    def read_as_one(self, a: tuple[str, ...], b: tuple[str, ...], *, gone: bool = False) -> bool:
+        """Whether this filesystem reads the paths *a* and *b* under the root, which were
+        both found, as one: they are the same, or differ only in case (see _as_read), and
+        wherever they differ, the directory they are in, listed afresh, lists only one
+        entry by either name, or cannot be listed. A filesystem that keeps case apart
+        lists both. If *gone*, the entry that *b* found has been moved away since, and
+        then the directory it was in lists none by its name."""
+        if len(a) != len(b):
+            return False
+        for depth, (x, y) in enumerate(zip(a, b)):
+            if x == y:
+                continue
+            key = _as_read(x)
+            if _as_read(y) != key:
+                return False
+            try:
+                listed = sum(_as_read(entry) == key for entry in self.get(a[:depth]).listdir())
+            except OSError:
+                continue
+            if listed != (0 if gone and depth == len(b) - 1 else 1):
+                return False
+        return True
+
+    def moved_as_read(self, rel: tuple[str, ...]) -> set[str]:
+        """The names (as read) that files have been moved to in the directory *rel*, under
+        any spelling of its path this filesystem reads as it (see read_as_one)."""
+        names = set(self.moved_to.get(rel, ()))
+        for other, moved in self.moved_to.items():
+            if other == rel or tuple(map(_as_read, other)) != tuple(map(_as_read, rel)):
+                continue
+            one = self._read_as_one.get((other, rel))
+            if one is None:
+                one = self._read_as_one[other, rel] = self.read_as_one(other, rel)
+            if one:
+                names |= moved
+        return names
+
     def remove_made(self) -> None:
         """Remove the directories this download has made that are still the ones it made,
         and empty, deepest first: once the move is undone, nothing of it is left."""
@@ -1967,9 +2115,11 @@ class _Staged:
     # (st_dev, st_ino) of the file created under the first.
     name: str
     backup: str
-    # Whether a file was at its destination when the destinations were checked.
+    # Whether a file was at its destination when the destinations were checked, and
+    # what _change_key gave for it then.
     existed: bool = False
     identity: tuple[int, int] | None = None
+    checked: tuple[int, int] | None = None
 
 
 @dataclass
@@ -2005,6 +2155,64 @@ class _Placement:
     # found to be then, if it could be looked up (see _is_new_file).
     identity: tuple[int, int] | None = None
     staged: os.stat_result | None = None
+    # Where what was moved aside is not an original but the file moved in for another
+    # name of the checkpoint, which this filesystem reads the same: that name's placement
+    # (see _move_all).
+    new_of: _Placement | None = None
+
+
+def _moved_in_for_another(
+    tree: _Tree,
+    placements: list[_Placement],
+    alike: dict[tuple[str, ...], tuple[str, ...]],
+    rel: tuple[str, ...],
+    found: os.stat_result | None,
+    *,
+    gone: bool = False,
+) -> _Placement | None:
+    """The placement of *placements* whose file this download has moved in *found* is,
+    where it is for another path of the checkpoint that reads as *rel* does regardless
+    of case (as *alike* tells, see _read_alike): the checkpoint has names that differ only
+    in case. It is if it has that file's number; or if it looks like it (see
+    _is_new_file), as on a FUSE filesystem that numbers each name it is given afresh
+    (smbnetfs), and this filesystem reads the two paths as one (see _Tree.read_as_one;
+    *gone* if the entry that *rel* found has been moved aside since): one that keeps
+    case apart can hold a file alike under each, another download's, say."""
+    key = alike.get(rel)
+    if found is None or key is None:
+        return None
+    for placement in reversed(placements):
+        if (
+            placement.moved_in
+            and placement.rel != rel
+            and alike.get(placement.rel) == key
+            and (
+                _identity(found) == placement.installed
+                or (
+                    _is_new_file(placement, found)
+                    and tree.read_as_one(placement.rel, rel, gone=gone)
+                )
+            )
+        ):
+            return placement
+    return None
+
+
+def _read_alike(paths: Iterable[tuple[str, ...]]) -> dict[tuple[str, ...], tuple[str, ...]]:
+    """Those of *paths* that another of them reads as, regardless of case, each with how
+    they read (see _as_read)."""
+    by_read: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+    for path in paths:
+        by_read.setdefault(tuple(map(_as_read, path)), set()).add(path)
+    return {path: read for read, alike in by_read.items() if len(alike) > 1 for path in alike}
+
+
+def _twins_collide(path: Path, twin: _Placement) -> _NamesCollide:
+    return _NamesCollide(
+        f"{path} finds the file this download has just moved to {'/'.join(twin.rel)!r}: "
+        "the checkpoint has names that differ only in case, which this filesystem does not "
+        "keep apart"
+    )
 
 
 def _is_new_file(placement: _Placement, found: os.stat_result | None) -> bool:
@@ -2069,8 +2277,10 @@ def _move_into_place(
     """Move each staged file to its destination under *root*, all or nothing.
 
     A file already at a destination is first moved aside into *staging*; one that its
-    directory, listed just before, does not list under that name (see _Dir.lists), or
-    an entry the name still finds once it is aside, makes the move fail. If any move
+    directory, listed as the files are moved in, does not list under that name (see
+    _Dir.lists), one this download has just moved in for another name of the checkpoint
+    (see _moved_in_for_another), or an entry the name still finds once it is aside,
+    makes the move fail. If any move
     fails, or the process is interrupted, the files moved in so far are taken out
     again and the originals restored; any that cannot be are left in *staging*.
     *known_dirs* holds the identities of the directories that existed when the
@@ -2131,6 +2341,28 @@ def _move_all(
     """Move *staged* into place under *root* through *tree* (see _move_into_place)."""
     placements: list[_Placement] = []
     moved_to = tree.moved_to
+    # What each directory files go into listed when last listed (see _Dir.lists): a
+    # directory is listed as the first file whose name finds an entry there goes in,
+    # and again for each entry that cannot be told to be one it listed under that name,
+    # unchanged since the destinations were checked (every entry, where listings give
+    # no inode numbers, as on sshfs, st_ctime is not a change time, as on Windows, or
+    # a lookup need not show what is there now, as on a network filesystem).
+    listings: dict[tuple[str, ...], dict[str, int | None]] = {}
+    # Whether a lookup in each of them shows what is there now (see _lookups_fresh).
+    fresh: dict[tuple[str, ...], bool] = {}
+    # The checkpoint's paths, and directories files go into, that read as others of them
+    # do regardless of case, which a filesystem that ignores case reads as one.
+    alike = _read_alike(file.rel for file in staged)
+    alike_dirs = _read_alike({file.rel[:-1] for file in staged})
+    # The manifest's change time: it was written just before the files are moved in, so
+    # an entry made once a directory has been listed for them has a later one (or the
+    # same, within one tick of a coarse clock). An entry is told unchanged since the
+    # destinations were checked only if its change time is earlier (see _Dir.lists).
+    try:
+        manifest = staging.lstat(_MANIFEST)
+    except OSError:
+        manifest = None
+    written = None if manifest is None else manifest.st_ctime_ns
     # Where staging could not be made private, others can add entries there. They can
     # then replace the files in *root* as well (see _check_as_open_as), and what they
     # put in staging is not told apart from this download's files, except by the
@@ -2150,15 +2382,34 @@ def _move_all(
                         f"{parent.path / name} is a directory"
                     )
                 own = moved_to.get(file.rel[:-1], set())
+                # Also those moved to the directory under another spelling of its path
+                # that the filesystem reads as its own.
+                own_read = tree.moved_as_read(file.rel[:-1]) if file.rel[:-1] in alike_dirs else own
+                if found is not None and file.rel[:-1] not in fresh:
+                    fresh[file.rel[:-1]] = _lookups_fresh(
+                        parent.path if parent._fd is None else parent._fd
+                    )
                 if found is not None and not parent.lists(
-                    name, found, existed=file.existed, own=own
+                    name,
+                    found,
+                    existed=file.existed,
+                    own=own_read,
+                    known=listings.setdefault(file.rel[:-1], {}),
+                    checked=(
+                        file.checked
+                        if file.checked is not None
+                        and written is not None
+                        and file.checked[1] < written
+                        and fresh[file.rel[:-1]]
+                        else None
+                    ),
                 ):
                     # Not listed under that name: another entry the filesystem now reads
                     # the name as (see below), made, or left as the only one, since the
                     # destinations were checked. One listed under it, by another download
-                    # of the checkpoint or this one (under another spelling a filesystem
-                    # that ignores case reads the same, see _lists_as), is replaced like
-                    # any other.
+                    # of the checkpoint, is replaced like any other; one this download has
+                    # moved in under another spelling a filesystem that ignores case
+                    # reads the same (see _lists_as) is not (see below).
                     key = _as_read(name)
                     try:
                         spellings = [
@@ -2167,8 +2418,13 @@ def _move_all(
                             if _as_read(entry) == key and entry != name
                         ]
                     except OSError:
+                        # Not listed (a drop box, say): the file this download has just
+                        # moved in for another name is told apart from its details.
+                        twin = _moved_in_for_another(tree, placements, alike, file.rel, found)
+                        if twin is not None:
+                            raise _twins_collide(parent.path / name, twin) from None
                         spellings = []
-                    case_pair = bool(spellings) and key in own
+                    case_pair = bool(spellings) and key in own_read
                     raise (_NamesCollide if case_pair else FileExistsError)(
                         f"{parent.path / name} "
                         + (
@@ -2198,6 +2454,12 @@ def _move_all(
                             else "; try again"
                         )
                     )
+                # The file this download has just moved in for another name of the
+                # checkpoint, which this filesystem reads the same: replacing it would lose
+                # it, and moving it aside, take it for an original.
+                twin = _moved_in_for_another(tree, placements, alike, file.rel, found)
+                if twin is not None:
+                    raise _twins_collide(parent.path / name, twin)
                 placement = _Placement(file.rel, file.existed, staged_name=file.name)
                 placements.append(placement)
                 moved_aside = told = maybe_aside = looked = False
@@ -2286,6 +2548,13 @@ def _move_all(
                     # A directory took the file's place after the check above; rolling
                     # back moves it back.
                     raise IsADirectoryError(f"{parent.path / name} is a directory")
+                twin = _moved_in_for_another(tree, placements, alike, file.rel, moved, gone=True)
+                if twin is not None:
+                    # As above, told apart only once moved aside: under another spelling
+                    # of a name, a FUSE filesystem can still show the details of the entry
+                    # the file moved in replaced. Rolling back moves it back.
+                    placement.new_of = twin
+                    raise _twins_collide(parent.path / name, twin)
                 if parent.lstat(name) is not None:
                     # The name finds an entry though the one there, if any, is aside: one
                     # made since, or one the filesystem reads the name as now that no entry
@@ -2440,7 +2709,14 @@ def _move_all(
                 unrestored = _describe(staging, failed)
             except BaseException:
                 moved = ["/".join(p.rel) for p in placements if p.moved_in or p.maybe_moved_in]
-                aside = [f"{'/'.join(p.rel)} as {p.backup}" for p in placements if p.backup]
+                aside = [
+                    f"{'/'.join(p.rel)} as {p.backup}"
+                    if p.new_of is None
+                    else f"{p.backup} (not an original: the file moved in for "
+                    f"{'/'.join(p.new_of.rel)})"
+                    for p in placements
+                    if p.backup
+                ]
                 logger.warning(
                     "Interrupted while undoing the move into %s: the new files moved in "
                     "may still be there (%s), and the originals moved aside, unless already "
@@ -2615,7 +2891,23 @@ def _roll_back(
                     if _still_staged(staging, placement.staged_name):
                         continue
             failed.append(placement)
-    return failed
+    # A file moved in for another name of the checkpoint, which this filesystem reads the
+    # same, and moved aside again (see _move_all) is not an original: one that could not
+    # be moved back is given its staged name again, which the manifest says it is, and
+    # deleted with staging.
+    left: list[_Placement] = []
+    for placement in failed:
+        twin = placement.new_of
+        if twin is not None and placement.backup is not None:
+            with contextlib.suppress(OSError):
+                if (
+                    staging.lstat(placement.backup) is not None
+                    and staging.lstat(twin.staged_name) is None
+                ):
+                    staging.move(placement.backup, staging, twin.staged_name)
+                    continue
+        left.append(placement)
+    return left
 
 
 def _describe(staging: _Dir, failed: list[_Placement]) -> str:
@@ -2631,6 +2923,7 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
     changed: list[str] = []
     alike: list[str] = []
     unseen: list[str] = []
+    twins: list[str] = []
     for p in failed:
         path = "/".join(p.rel)
         if p.backup is None:
@@ -2647,6 +2940,12 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
             aside: bool | None = staging.lstat(p.backup) is not None
         except OSError:
             aside = None  # Unknown; not claimed gone.
+        if p.new_of is not None:
+            # Not an original, and not said to be one (see _move_all); once gone from
+            # staging, it was moved back, or nothing is left of it to say.
+            if aside is not False:
+                twins.append(f"{'/'.join(p.new_of.rel)} as {p.backup}")
+            continue
         if p.unsure and not aside:
             # Where the move may not have taken effect, or the move back may have, an
             # original that cannot be looked up in staging is not said to be kept there.
@@ -2685,6 +2984,12 @@ def _describe(staging: _Dir, failed: list[_Placement]) -> str:
             "be told (the move was interrupted or reported a failure that may have taken "
             f"effect, and {staging.path} could not be looked in): {', '.join(unknown)}; "
             "check both"
+        )
+    if twins:
+        notes.append(
+            f"these files moved in were moved aside into {staging.path} again, for names "
+            "of the checkpoint that this filesystem reads as theirs, and could not be moved "
+            f"back; they are not originals: {', '.join(twins)}"
         )
     if left:
         notes.append(f"these new files could not be removed: {', '.join(left)}")

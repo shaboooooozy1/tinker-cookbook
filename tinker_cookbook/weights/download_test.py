@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -615,6 +616,26 @@ def _folds_case(directory: Path) -> bool:
         probe.rmdir()
 
 
+def _wait_for_the_clock(directory: Path) -> None:
+    """Wait until a file made in *directory* has a later change time than every entry in
+    it: one made from now on (the staging manifest) then has one too, also where the
+    filesystem keeps times in coarse ticks."""
+    latest = max(p.lstat().st_ctime_ns for p in directory.rglob("*"))
+    deadline = time.monotonic() + 10
+    for i in range(1_000_000):
+        # A new name each time: a file made again under a name just removed can be given
+        # the creation time the removed one had (NTFS), which st_ctime is on Windows.
+        probe = directory / f"clock-probe-{i}"
+        probe.write_bytes(b"")
+        try:
+            if probe.lstat().st_ctime_ns > latest:
+                return
+        finally:
+            probe.unlink()
+        assert time.monotonic() < deadline, f"no later change time in {directory}"
+        time.sleep(0.001)
+
+
 # How the error ends when originals are kept in the staging directory.
 _TO_FINISH = (
     "; to finish, download again (then delete the staging directory, which also holds "
@@ -623,15 +644,19 @@ _TO_FINISH = (
 
 
 @contextmanager
-def _fuse_ignoring_case(directories: set[Path], *, details_kept: bool) -> Iterator[None]:
+def _fuse_ignoring_case(
+    directories: set[Path], *, details_kept: bool, renumbered: bool = False
+) -> Iterator[None]:
     """Make *directories* look as a FUSE filesystem that ignores case and lists no
     inode numbers does (exfat-fuse, fusefat, sshfs to such a server): a name finds the
     entry listed under any spelling of it. If *details_kept*, the details found for a
     spelling are kept until a file is moved to or from that spelling (as FUSE keeps
-    them for a while), whatever happens to the entry under another spelling."""
+    them for a while), whatever happens to the entry under another spelling. If
+    *renumbered*, an entry found under a spelling other than its own is given a number
+    for that spelling (as smbnetfs numbers each name it is given afresh)."""
     real_lstat, real_move, real_stat = _Dir.lstat, _Dir.move, Path.stat
     real_scan_numbered = _download._scan_numbered
-    kept: dict[tuple[Path, str], os.stat_result] = {}
+    kept: dict[tuple[Path, str], Any] = {}
 
     def read(directory: Path, name: str) -> str:
         if directory not in directories:
@@ -639,12 +664,15 @@ def _fuse_ignoring_case(directories: set[Path], *, details_kept: bool) -> Iterat
         same = [entry for entry in os.listdir(directory) if entry.lower() == name.lower()]
         return same[0] if same else name
 
-    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+    def lstat(self: _Dir, name: str) -> Any:
         if self.path not in directories:
             return real_lstat(self, name)
         if (self.path, name) in kept:
             return kept[self.path, name]
-        found = real_lstat(self, read(self.path, name))
+        spelling = read(self.path, name)
+        found: Any = real_lstat(self, spelling)
+        if found is not None and renumbered and spelling != name:
+            found = _Changed(found, st_ino=zlib.crc32(name.encode()))
         if found is not None and details_kept:
             kept[self.path, name] = found
         return found
@@ -663,6 +691,74 @@ def _fuse_ignoring_case(directories: set[Path], *, details_kept: bool) -> Iterat
     with (
         patch.object(_Dir, "lstat", lstat),
         patch.object(_Dir, "move", move),
+        patch.object(Path, "stat", stat),
+        patch.object(_download, "_scan_numbered", scan_numbered),
+    ):
+        yield
+
+
+@contextmanager
+def _ignoring_case(root: Path, *, numbered: bool = True) -> Iterator[None]:
+    """Make everything under *root* look as a filesystem that ignores case, and keeps the
+    case a name is made in, does (APFS, NTFS): a path finds the entry each of its parts
+    names in any case, and a directory cannot be made beside an entry whose name differs
+    only in case. Unless *numbered*, listings give no inode numbers (as a FUSE
+    filesystem that ignores case does)."""
+    real_lstat, real_move, real_subdir = _Dir.lstat, _Dir.move, _Dir.subdir
+    real_mkdir, real_rmdir, real_unlink = _Dir._mkdir, _Dir._rmdir, _Dir.unlink
+    real_stat, real_scan_numbered = Path.stat, _download._scan_numbered
+
+    def spelled(path: Path) -> Path:
+        if not path.is_relative_to(root):
+            return path
+        found = root
+        for part in path.relative_to(root).parts:
+            try:
+                same = [entry for entry in os.listdir(found) if entry.lower() == part.lower()]
+            except OSError:
+                same = []
+            found /= same[0] if same else part
+        return found
+
+    def name_in(directory: _Dir, name: str) -> str:
+        return spelled(directory.path / name).name
+
+    def lstat(self: _Dir, name: str) -> os.stat_result | None:
+        return real_lstat(self, name_in(self, name))
+
+    def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+        real_move(self, name_in(self, name), dst, name_in(dst, dst_name))
+
+    def subdir(self: _Dir, name: str, *, listable: bool = False) -> _Dir:
+        return real_subdir(self, name_in(self, name), listable=listable)
+
+    def mkdir(self: _Dir, name: str, mode: int) -> None:
+        if any(entry.lower() == name.lower() for entry in os.listdir(spelled(self.path))):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(self.path / name))
+        real_mkdir(self, name, mode)
+
+    def rmdir(self: _Dir, name: str) -> None:
+        real_rmdir(self, name_in(self, name))
+
+    def unlink(self: _Dir, name: str) -> None:
+        real_unlink(self, name_in(self, name))
+
+    def stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        return real_stat(spelled(self), follow_symlinks=follow_symlinks)
+
+    def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+        listed = real_scan_numbered(
+            spelled(directory) if isinstance(directory, Path) else directory
+        )
+        return listed if numbered else dict.fromkeys(listed, _FUSE_UNKNOWN_INO)
+
+    with (
+        patch.object(_Dir, "lstat", lstat),
+        patch.object(_Dir, "move", move),
+        patch.object(_Dir, "subdir", subdir),
+        patch.object(_Dir, "_mkdir", mkdir),
+        patch.object(_Dir, "_rmdir", rmdir),
+        patch.object(_Dir, "unlink", unlink),
         patch.object(Path, "stat", stat),
         patch.object(_download, "_scan_numbered", scan_numbered),
     ):
@@ -2041,7 +2137,7 @@ class TestExternalWeights:
             destinations, _, found_files = _download._check_destinations(tmp_path, [listed])
 
         assert destinations == {listed: Path(listed).parts}
-        assert found_files == {Path(listed).parts}
+        assert found_files.keys() == {Path(listed).parts}
 
     def test_a_name_listed_without_an_inode_number_is_not_refused(self, tmp_path: Path):
         # Listed under the checkpoint's own spelling, which is enough: the number is
@@ -2059,7 +2155,7 @@ class TestExternalWeights:
             )
 
         assert set(found_dirs) == {("sub",)}
-        assert found_files == {("sub", "config.json")}
+        assert found_files.keys() == {("sub", "config.json")}
 
     @pytest.mark.parametrize("first", ["README.md", "readme.md"])
     def test_a_name_listed_with_another_spelling_of_it_is_not_refused(
@@ -2078,7 +2174,7 @@ class TestExternalWeights:
         with _listing(listing):
             _, _, found_files = _download._check_destinations(tmp_path, ["README.md"])
 
-        assert found_files == {("README.md",)}
+        assert found_files.keys() == {("README.md",)}
 
     @pytest.mark.parametrize(
         ("listed", "existing"),
@@ -2109,7 +2205,7 @@ class TestExternalWeights:
             destinations, _, found_files = _download._check_destinations(tmp_path, [listed])
 
         assert destinations == {listed: Path(listed).parts}
-        assert found_files == {Path(listed).parts}
+        assert found_files.keys() == {Path(listed).parts}
 
     @pytest.mark.parametrize(
         "differs",
@@ -2321,7 +2417,7 @@ class TestExternalWeights:
         ):
             _, _, found_files = _download._check_destinations(tmp_path, ["KEY.json"])
 
-        assert found_files == {("KEY.json",)}
+        assert found_files.keys() == {("KEY.json",)}
 
     @pytest.mark.parametrize(
         ("name", "mangled"),
@@ -2422,13 +2518,18 @@ class TestExternalWeights:
         numbered: dict[str, int | None] = dict(listed)
         assert _download._lists_as(numbered, name, found, lambda _: different, own) is counts
 
-    def test_a_name_this_download_moved_a_file_to_is_replaced_in_another_case(
-        self, tmp_path: Path, file_ops_mode: bool
+    @pytest.mark.parametrize("fuse", ["details-kept", "fresh", "renumbered"])
+    def test_a_name_this_download_moved_a_file_to_in_another_case_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool, fuse: str
     ):
         # A checkpoint listing Tokenizer.json and tokenizer.json, downloaded again where
-        # case is ignored: Tokenizer.json replaces the file there first, after which
-        # tokenizer.json can still show the details of the file it replaced. It is this
-        # download's own file, and is replaced in turn.
+        # case is ignored and no inode numbers are listed: Tokenizer.json replaces the file
+        # there first, after which tokenizer.json finds that file. Replacing it would lose
+        # it, and moving it aside, take it for an original: the download fails. Also where
+        # it is found under another number, but looks like it. Where the name still shows
+        # the details of the file it replaced, that is told only once the file is moved
+        # aside, and it is moved back.
+        details_kept = fuse == "details-kept"
         (tmp_path / "tokenizer.json").write_bytes(b"old tokenizer")
         (tmp_path / "config.json").write_bytes(b"old config")
         urls = {
@@ -2442,17 +2543,199 @@ class TestExternalWeights:
             "https://storage/b": b"new config",
             "https://storage/c": b"lower",
         }
+        aside: list[str] = []
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst.path != tmp_path and dst_name.startswith("backup-"):
+                aside.append(dst_name)
+            real_move(self, name, dst, dst_name)
 
         with (
+            patch.object(_Dir, "move", move),
             _patched(service_client, bodies),
-            _fuse_ignoring_case({tmp_path}, details_kept=True),
+            _fuse_ignoring_case(
+                {tmp_path}, details_kept=details_kept, renumbered=fuse == "renumbered"
+            ),
+            pytest.raises(WeightsDownloadError) as raised,
         ):
             download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
 
-        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
-            "tokenizer.json": b"lower",
-            "config.json": b"new config",
+        message = str(raised.value)
+        assert (
+            f"{tmp_path / 'tokenizer.json'} finds the file this download has just moved to "
+            "'Tokenizer.json': the checkpoint has names that differ only in case, which this "
+            "filesystem does not keep apart"
+        ) in message
+        assert message.endswith("Files already there were restored."), message
+        assert aside == ["backup-0", "backup-1", "backup-2"][: 3 if details_kept else 2]
+        # (Restored under the spelling the checkpoint gives it, which this filesystem reads
+        # the same.)
+        assert {p.name.lower(): p.read_bytes() for p in tmp_path.iterdir()} == {
+            "tokenizer.json": b"old tokenizer",
+            "config.json": b"old config",
         }
+
+    @pytest.mark.parametrize(
+        "outcome", ["fails", "stuck", "unknown", "taken", "gone", "interrupted"]
+    )
+    def test_a_file_moved_in_for_a_name_in_another_case_is_not_called_an_original(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        outcome: str,
+        caplog: pytest.LogCaptureFixture,
+    ):
+        # As above, where tokenizer.json still shows the details of the file Tokenizer.json
+        # replaced: the file moved in for Tokenizer.json is moved aside for tokenizer.json
+        # before the download can tell, and the move back fails, or is interrupted. It is
+        # not an original: it is given its staged name again, which the manifest says it
+        # is, and goes with staging; where that fails too (stuck), staging cannot be looked
+        # in (unknown), or another process has taken that name in staging since (taken,
+        # where staging could not be made private), it is said to be the file moved in for
+        # Tokenizer.json. Where it is gone from staging, nothing is said of it.
+        (tmp_path / "tokenizer.json").write_bytes(b"old tokenizer")
+        urls = {"Tokenizer.json": "https://storage/a", "tokenizer.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+        real_move, real_lstat = _Dir.move, _Dir.lstat
+        failed: list[str] = []
+        staged: list[str] = []
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            if dst.path == tmp_path and dst_name == "Tokenizer.json":
+                staged.append(name)
+            if name == "backup-1" and (dst.path == tmp_path or outcome == "stuck"):
+                if outcome == "interrupted":
+                    raise KeyboardInterrupt
+                if outcome == "gone":
+                    self.unlink(name)
+                if outcome == "taken":
+                    (self.path / staged[0]).write_bytes(b"theirs")
+                failed.append(name)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_move(self, name, dst, dst_name)
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if outcome == "unknown" and failed and name == "backup-1":
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real_lstat(self, name)
+
+        with (
+            patch.object(_Dir, "move", move),
+            patch.object(_Dir, "lstat", lstat),
+            _patched(service_client, bodies),
+            _fuse_ignoring_case({tmp_path}, details_kept=True),
+            caplog.at_level(logging.WARNING, logger=_download.__name__),
+            pytest.raises(
+                KeyboardInterrupt if outcome == "interrupted" else WeightsDownloadError
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        stagings = [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+        if outcome == "interrupted":
+            assert (
+                "lists them): Tokenizer.json as backup-0, backup-1 (not an original: the file "
+                "moved in for Tokenizer.json)."
+            ) in caplog.text
+            (staging,) = stagings
+            assert (staging / "backup-1").read_bytes() == b"upper"
+            assert (staging / "backup-0").read_bytes() == b"old tokenizer"
+            return
+        assert {p.name.lower(): p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == {
+            "tokenizer.json": b"old tokenizer"
+        }
+        message = str(raised.value)
+        assert "originals are kept" not in message
+        if outcome in ("fails", "gone"):
+            assert message.endswith("Files already there were restored."), message
+            assert "backup-1" not in message
+            assert stagings == []
+            return
+        (staging,) = stagings
+        assert (staging / "backup-1").read_bytes() == b"upper"
+        assert (
+            "The move was not entirely undone: these files moved in were moved aside into "
+            f"{staging} again, for names of the checkpoint that this filesystem reads as "
+            "theirs, and could not be moved back; they are not originals: Tokenizer.json as "
+            "backup-1."
+        ) in message
+        if outcome == "taken":
+            assert (staging / staged[0]).read_bytes() == b"theirs"
+
+    def test_a_file_moved_in_for_a_name_in_another_case_and_changed_since_is_still_told(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # As above, but another process writes to the file moved in for Tokenizer.json
+        # before tokenizer.json finds it: it no longer looks like the file moved in, but
+        # has its number, and is still told for it. As it is not the file moved in, the
+        # rollback leaves it, and the original it replaced, in staging, is named.
+        (tmp_path / "tokenizer.json").write_bytes(b"old tokenizer")
+        urls = {"Tokenizer.json": "https://storage/a", "tokenizer.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst.path == tmp_path and dst_name == "Tokenizer.json":
+                with open(tmp_path / "Tokenizer.json", "ab") as f:
+                    f.write(b" changed")
+
+        with (
+            patch.object(_Dir, "move", move),
+            _patched(service_client, bodies),
+            _fuse_ignoring_case({tmp_path}, details_kept=False),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = (p for p in tmp_path.iterdir() if _is_staging_name(p.name))
+        assert (
+            f"{tmp_path / 'tokenizer.json'} finds the file this download has just moved to "
+            "'Tokenizer.json'"
+        ) in str(raised.value)
+        assert (tmp_path / "Tokenizer.json").read_bytes() == b"upper changed"
+        assert (staging / "backup-0").read_bytes() == b"old tokenizer"
+
+    @pytest.mark.parametrize(
+        ("link", "twin"),
+        [("b.json", None), ("sub/a.JSON", None), ("b.json", "B.json")],
+        ids=["other name", "other directory", "beside its twin"],
+    )
+    def test_another_name_for_a_file_moved_in_is_not_taken_for_another_case_of_its_name(
+        self, tmp_path: Path, file_ops_mode: bool, link: str, twin: str | None
+    ):
+        # Once a.json has been moved in, another process gives it another name the
+        # checkpoint lists (one that is not a.json in another case, or a.JSON in another
+        # directory). That entry is replaced, as one another download of the checkpoint
+        # puts there is: a.json and that name do not differ only in case, even where the
+        # checkpoint also lists that name in another case (B.json, on a filesystem that
+        # keeps case apart, moved in before a.json).
+        if twin is not None and _folds_case(tmp_path):
+            pytest.skip("the filesystem does not keep case apart")
+        (tmp_path / "sub").mkdir()
+        urls = {"a.json": "https://storage/a", link: "https://storage/b"}
+        if twin is not None:
+            urls[twin] = "https://storage/c"
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"a", "https://storage/b": b"b", "https://storage/c": b"cc"}
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst.path == tmp_path and dst_name == "a.json":
+                os.link(tmp_path / "a.json", tmp_path / link)
+
+        with patch.object(_Dir, "move", move), _patched(service_client, bodies):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "a.json").read_bytes() == b"a"
+        assert (tmp_path / link).read_bytes() == b"b"
+        assert (tmp_path / "a.json").stat().st_nlink == 1
+        if twin is not None:
+            assert (tmp_path / twin).read_bytes() == b"cc"
 
     def test_a_name_moved_to_in_one_directory_is_not_taken_for_one_in_another(
         self, tmp_path: Path, file_ops_mode: bool
@@ -2494,6 +2777,245 @@ class TestExternalWeights:
         ]
         assert (tmp_path / "sub" / "TOKENIZER.JSON").read_bytes() == b"theirs"
         assert (tmp_path / "sub" / "other.json").read_bytes() == b"theirs"
+
+    @pytest.mark.parametrize("existed", [True, False], ids=["replacing", "new"])
+    @pytest.mark.parametrize("numbered", [True, False], ids=["numbered", "unnumbered"])
+    @pytest.mark.parametrize("names", [("x.json", "x.json"), ("A.md", "a.md")])
+    def test_names_differing_only_in_the_case_of_a_directory_that_exists_are_refused(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        existed: bool,
+        numbered: bool,
+        names: tuple[str, str],
+    ):
+        # The checkpoint has Subdirectory/<name> and subdirectory/<name> (in another
+        # case), and subdirectory exists, which a filesystem that ignores case finds for
+        # Subdirectory too: the second finds the file the download has just moved in for
+        # the first (or, where listings give no inode numbers, its directory lists that
+        # one only, by another name). Refused, not taken for an original and replaced,
+        # and the move undone. (Where listings give no inode numbers, a name with the
+        # shape of an 8.3 name that its directory lists only in another case is refused
+        # before anything is moved: see
+        # test_a_name_shaped_like_an_8_3_name_is_refused_in_another_case_without_numbers.)
+        (tmp_path / "subdirectory").mkdir()
+        (tmp_path / "config.json").write_bytes(b"old config")
+        if existed:
+            (tmp_path / "subdirectory" / names[1]).write_bytes(b"old")
+        rels = (f"Subdirectory/{names[0]}", f"subdirectory/{names[1]}", "config.json")
+        urls = {rel: f"https://storage/{rel}" for rel in rels}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {url: rel.encode() for rel, url in urls.items()}
+
+        with (
+            _patched(service_client, bodies),
+            _ignoring_case(tmp_path, numbered=numbered),
+            pytest.raises(WeightsDownloadError) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        message = str(raised.value)
+        if existed and not numbered and names[0] != names[1]:
+            assert message.startswith("Cannot download 'Subdirectory/A.md'"), message
+        else:
+            assert "differ only in case" in message, message
+            assert "try again" not in message
+            assert message.endswith("Files already there were restored."), message
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json", "subdirectory"]
+        assert (tmp_path / "config.json").read_bytes() == b"old config"
+        # (Restored under either spelling, which this filesystem reads the same.)
+        assert {p.name.lower(): p.read_bytes() for p in (tmp_path / "subdirectory").iterdir()} == (
+            {names[1]: b"old"} if existed else {}
+        )
+
+    @pytest.mark.parametrize(
+        ("first", "second", "listing"),
+        [
+            ("X/a.json", "x/b.json", "lists it only as 'X', which this download has just made"),
+            ("foo", "FOO/bar.json", "lists only 'foo' for it and another file of the checkpoint"),
+        ],
+        ids=["directory", "file"],
+    )
+    def test_a_directory_beside_one_made_or_a_file_moved_in_under_another_spelling_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool, first: str, second: str, listing: str
+    ):
+        # As above, where the second is a directory the download is to make in
+        # subdirectory, beside the directory it has just made, or the file it has just
+        # moved in, for the first, in Subdirectory, which is subdirectory under another
+        # spelling: it cannot be made. Refused as such, not as one another process made.
+        (tmp_path / "subdirectory").mkdir()
+        (tmp_path / "config.json").write_bytes(b"old config")
+        rels = (f"Subdirectory/{first}", f"subdirectory/{second}", "config.json")
+        urls = {rel: f"https://storage/{rel}" for rel in rels}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            _ignoring_case(tmp_path),
+            pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert listing in str(raised.value)
+        assert "try again" not in str(raised.value)
+        assert str(raised.value).endswith("Files already there were restored."), raised.value
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json", "subdirectory"]
+        assert (tmp_path / "config.json").read_bytes() == b"old config"
+        assert list((tmp_path / "subdirectory").iterdir()) == []
+
+    @pytest.mark.parametrize("where", ["same directory", "directories"])
+    def test_files_alike_under_names_differing_only_in_case_are_both_downloaded(
+        self, tmp_path: Path, file_ops_mode: bool, where: str
+    ):
+        # A filesystem that keeps case apart, where another download of the checkpoint
+        # (another rank) has moved its files in already, its tokenizer.json written
+        # within the same tick of the clock as this download's Tokenizer.json, so that
+        # it looks like the file just moved in (emulated by giving it that file's
+        # modification time). It is not that file: the directory lists both names.
+        if _folds_case(tmp_path):
+            pytest.skip("the filesystem does not keep case apart")
+        upper, lower = (
+            ("Tokenizer.json", "tokenizer.json")
+            if where == "same directory"
+            else ("Sub/tokenizer.json", "sub/tokenizer.json")
+        )
+        for rel in (upper, lower):
+            (tmp_path / rel).parent.mkdir(exist_ok=True)
+            (tmp_path / rel).write_bytes(b"same")
+        urls = {upper: "https://storage/a", lower: "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"SAME", "https://storage/b": b"same"}
+        real_move = _Dir.move
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, name, dst, dst_name)
+            if dst.path / dst_name == tmp_path / upper:
+                new = (tmp_path / upper).stat()
+                os.utime(tmp_path / lower, ns=(new.st_atime_ns, new.st_mtime_ns))
+
+        with patch.object(_Dir, "move", move), _patched(service_client, bodies):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / upper).read_bytes() == b"SAME"
+        assert (tmp_path / lower).read_bytes() == b"same"
+        assert not [p for p in tmp_path.iterdir() if _is_staging_name(p.name)]
+
+    @pytest.mark.parametrize("renumbered", [False, True], ids=["numbered", "renumbered"])
+    def test_a_name_differing_only_in_case_is_refused_where_its_directory_cannot_be_listed(
+        self, tmp_path: Path, file_ops_mode: bool, renumbered: bool
+    ):
+        # The output directory can be searched and written but not read (a drop box): it
+        # cannot be listed, so the second name, which finds the file just moved in for
+        # the first, is told by that file's number, or, where a FUSE filesystem numbers
+        # each name it is given afresh (smbnetfs), by how it looks, the directory being
+        # taken to read both names as one (see _Tree.read_as_one). Refused as such, not as
+        # an entry another process made, and the file moved in for the first removed again.
+        urls = {"Tokenizer.json": "https://storage/a", "tokenizer.json": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"upper", "https://storage/b": b"lower"}
+        real_scan_numbered, real_listdir = _download._scan_numbered, _Dir.listdir
+
+        def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+            # (os.stat takes a descriptor as well as a path: no /proc needed.)
+            if os.path.samestat(os.stat(directory), os.stat(tmp_path)):
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_scan_numbered(directory)
+
+        def listdir(self: _Dir) -> list[str]:
+            if self.path == tmp_path:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_listdir(self)
+
+        with (
+            _patched(service_client, bodies),
+            _ignoring_case(tmp_path),
+            patch.object(_download, "_scan_numbered", scan_numbered),
+            patch.object(_Dir, "listdir", listdir),
+        ):
+            ignoring_lstat = _Dir.lstat
+
+            def lstat(self: _Dir, name: str) -> Any:
+                found = ignoring_lstat(self, name)
+                if (
+                    renumbered
+                    and found is not None
+                    and self.path / name == tmp_path / "tokenizer.json"
+                ):
+                    return _Changed(found, st_ino=zlib.crc32(name.encode()))
+                return found
+
+            with (
+                patch.object(_Dir, "lstat", lstat),
+                pytest.raises(WeightsDownloadError, match="differ only in case") as raised,
+            ):
+                download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (
+            f"{tmp_path / 'tokenizer.json'} finds the file this download has just moved to "
+            "'Tokenizer.json'"
+        ) in str(raised.value)
+        assert str(raised.value).endswith("Files already there were restored."), raised.value
+        assert not [p for p in tmp_path.iterdir() if not _is_staging_name(p.name)]
+
+    @pytest.mark.parametrize(
+        ("a", "b", "listed", "gone", "one"),
+        [
+            (("Sub", "x.json"), ("Sub", "x.json"), None, False, True),
+            (("Sub", "x.json"), ("sub", "x.json"), ["Sub", "other"], False, True),
+            (("Sub", "x.json"), ("sub", "x.json"), ["Sub", "sub"], False, False),
+            (("Sub", "x.json"), ("sub", "x.json"), OSError, False, True),
+            (("Sub", "x.json"), ("Other", "x.json"), ["Sub", "Other"], False, False),
+            (("Sub", "x.json"), ("sub",), ["Sub"], False, False),
+            (("X.json",), ("x.json",), [], True, True),
+            (("X.json",), ("x.json",), [], False, False),
+            (("X.json",), ("x.json",), ["X.json"], True, False),
+            (("Sub", "x.json"), ("sub", "x.json"), ["Sub"], True, True),
+        ],
+        ids=[
+            "same",
+            "one listed",
+            "both listed",
+            "unlistable",
+            "other name",
+            "other length",
+            "gone",
+            "none listed",
+            "gone but listed",
+            "gone from a directory listed",
+        ],
+    )
+    def test_two_paths_are_one_where_their_directory_lists_one_entry_for_both(
+        self,
+        tmp_path: Path,
+        file_ops_mode: bool,
+        a: tuple[str, ...],
+        b: tuple[str, ...],
+        listed: list[str] | type[OSError] | None,
+        gone: bool,
+        one: bool,
+    ):
+        # Two paths that differ only in case are one where, wherever they differ, their
+        # directory lists a single entry by either name (none in the directory the entry
+        # *b* found was in, where it has been moved away since), or cannot be listed: a
+        # filesystem that keeps case apart lists both. Paths that differ otherwise, or in
+        # length, are never one.
+        def listdir(self: _Dir) -> list[str]:
+            assert self.path == tmp_path
+            assert listed is not None, "the same path needs no listing"
+            if not isinstance(listed, list):
+                raise listed(errno.EIO, os.strerror(errno.EIO))
+            return listed
+
+        with (
+            _Dir.open(tmp_path) as root,
+            root.new_staging_subdir() as staging,
+            patch.object(_Dir, "listdir", listdir),
+        ):
+            tree = _download._Tree(root, staging, {})
+            try:
+                assert tree.read_as_one(a, b, gone=gone) is one
+            finally:
+                tree.close()
 
     @pytest.mark.parametrize("details_kept", [True, False])
     def test_a_checkpoint_with_names_differing_only_in_case_is_refused_as_such(
@@ -3679,6 +4201,429 @@ class TestExternalWeights:
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {
             "training_notes.txt": b"theirs"
         }
+
+    @pytest.mark.parametrize("numbered", [True, False], ids=["numbered", "unnumbered"])
+    def test_a_name_that_finds_another_entry_since_its_directory_was_listed_is_refused(
+        self, tmp_path: Path, file_ops_mode: bool, numbered: bool
+    ):
+        # As above, but TRAIN_YE.TXT is deleted once A.json has been moved in, after its
+        # directory was listed for that: the entry its name then finds is not the one
+        # listed under it, so the directory is listed again, and does not list it. As the
+        # move fails on an entry it did not expect, A.json is left in place. Also where
+        # neither the listing nor a lookup gives those entries a number (FUSE), so that
+        # the numbers agree without showing that the entry is the one listed, even where
+        # their change times are the same.
+        (tmp_path / "A.json").write_bytes(b"old")
+        (tmp_path / "TRAIN_YE.TXT").write_bytes(b"planted")
+        (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+        real_lstat, real_move, real_stat = _Dir.lstat, _Dir.move, Path.stat
+        real_scan_numbered = _download._scan_numbered
+        unnumbered = set() if numbered else {"TRAIN_YE.TXT", "training_notes.txt"}
+        # Before the staging manifest's change time.
+        then = 1_000_000_000
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> Any:
+            found = real_lstat(self, read(self, name))
+            if found is not None and self.path == tmp_path and name in unnumbered:
+                return _Changed(found, st_ino=_FUSE_UNKNOWN_INO, st_ctime_ns=then)
+            return found
+
+        def stat_(self: Path, *, follow_symlinks: bool = True) -> Any:
+            found = real_stat(self, follow_symlinks=follow_symlinks)
+            if self.parent == tmp_path and self.name in unnumbered:
+                return _Changed(found, st_ino=_FUSE_UNKNOWN_INO, st_ctime_ns=then)
+            return found
+
+        def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+            listed = real_scan_numbered(directory)
+            if os.path.samestat(os.stat(directory), os.stat(tmp_path)):
+                listed.update(dict.fromkeys(unnumbered & set(listed), _FUSE_UNKNOWN_INO))
+            return listed
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+            if dst.path == tmp_path and dst_name == "A.json":
+                (tmp_path / "TRAIN_YE.TXT").unlink()
+
+        urls = {"A.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+            patch.object(Path, "stat", stat_),
+            patch.object(_download, "_scan_numbered", scan_numbered),
+            pytest.raises(
+                WeightsDownloadError, match="no longer lists it under that name"
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (staging,) = tmp_path.glob(".*.download")
+        assert str(raised.value).endswith(
+            "The move was not entirely undone: these new files were left in place, as "
+            "another process may be moving files there too (another download of the "
+            "checkpoint may have moved its own there, which this one replaced), and the "
+            f"originals they replaced are kept in {staging} (manifest.json there lists "
+            "them): A.json as backup-0" + _TO_FINISH
+        )
+        assert (tmp_path / "training_notes.txt").read_bytes() == b"theirs"
+        assert (tmp_path / "A.json").read_bytes() == b"new"
+        assert (staging / "backup-0").read_bytes() == b"old"
+
+    @pytest.mark.parametrize("filesystem", ["local", "network", "windows"])
+    def test_each_directory_is_listed_once_as_the_files_replacing_others_go_in(
+        self, tmp_path: Path, file_ops_mode: bool, filesystem: str
+    ):
+        # Not once for each file: that would read n² entries for n files. Nor again for
+        # tokenizer.json, moved in after the files in Sub. Whatever the case of the names.
+        # But where no change time tells that an entry is unchanged since the destinations
+        # were checked (Windows, whose st_ctime is the creation time), or a lookup can
+        # give what a client kept of a server's answer (a network filesystem, see
+        # test_an_entry_a_client_kept_the_details_of_is_not_taken_for_it), once for each
+        # file.
+        names = [f"Model-{i:05d}.safetensors" for i in range(12)]
+        rels = [*names, *(f"Sub/{name}" for name in names[:6]), "tokenizer.json"]
+        (tmp_path / "Sub").mkdir()
+        for rel in rels:
+            (tmp_path / rel).write_bytes(b"old")
+        # The staging manifest, made later, then has a later change time than these.
+        _wait_for_the_clock(tmp_path)
+        urls = {rel: f"https://storage/{rel}" for rel in rels}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_list_numbered = _download._list_numbered
+        listed: list[Path | int] = []
+
+        def list_numbered(directory: Path | int) -> dict[str, int | None] | None:
+            listed.append(directory)
+            return real_list_numbered(directory)
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_download, "_list_numbered", list_numbered),
+            patch.object(_download, "_CTIME_CHANGES", filesystem != "windows"),
+            patch.object(_download, "_lookups_fresh", lambda directory: filesystem != "network"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        # Each of the two directories once as the destinations are checked, and once as
+        # the files are moved in (or for each file moved in).
+        assert len(listed) == (4 if filesystem == "local" else 2 + len(rels)), listed
+        assert all((tmp_path / rel).read_bytes() == b"new" for rel in rels)
+
+    def test_each_directory_is_asked_about_on_its_own_filesystem(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # output_dir is on a disk of this machine, and Sub is a mount point of a network
+        # filesystem in it (as _lookups_fresh tells by the directory asked about). Each
+        # directory files go into is asked about once, itself: the files in output_dir
+        # need one listing as they go in, each file in Sub its own.
+        names = [f"Model-{i:05d}.safetensors" for i in range(4)]
+        rels = [*names, *(f"Sub/{name}" for name in names)]
+        (tmp_path / "Sub").mkdir()
+        for rel in rels:
+            (tmp_path / rel).write_bytes(b"old")
+        # The staging manifest, made later, then has a later change time than these.
+        _wait_for_the_clock(tmp_path)
+        root, sub = os.stat(tmp_path), os.stat(tmp_path / "Sub")
+        urls = {rel: f"https://storage/{rel}" for rel in rels}
+        service_client, _, _ = _clients(_urls_response(urls))
+        real_list_numbered = _download._list_numbered
+
+        def which(directory: Path | int) -> str:
+            found = os.stat(directory)
+            if os.path.samestat(found, sub):
+                return "Sub"
+            return "root" if os.path.samestat(found, root) else "other"
+
+        listed: list[str] = []
+        asked: list[str] = []
+
+        def list_numbered(directory: Path | int) -> dict[str, int | None] | None:
+            listed.append(which(directory))
+            return real_list_numbered(directory)
+
+        def lookups_fresh(directory: Path | int) -> bool:
+            asked.append(which(directory))
+            return asked[-1] != "Sub"
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_download, "_list_numbered", list_numbered),
+            patch.object(_download, "_lookups_fresh", lookups_fresh),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert sorted(asked) == ["Sub", "root"], asked
+        # Each once as the destinations are checked, then output_dir once as its files go
+        # in, and Sub once for each of its files.
+        assert listed.count("root") == 2, listed
+        assert listed.count("Sub") == 1 + len(names), listed
+        assert all((tmp_path / rel).read_bytes() == b"new" for rel in rels)
+
+    def test_the_latest_listing_of_a_directory_tells_what_it_lists(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # Once A.json has been moved in, another download moves its B.json in, and
+        # TRAIN_YE.TXT is renamed to training_notes.txt, which the name then finds (see
+        # above), on a filesystem where renaming a file keeps its change time. B.json is
+        # not the entry listed, so the directory is listed again for it, and that listing,
+        # not the first, tells that TRAIN_YE.TXT is no longer listed: the renamed file,
+        # the one first listed under it, unchanged since, is not replaced.
+        for name in ("A.json", "B.json", "TRAIN_YE.TXT"):
+            (tmp_path / name).write_bytes(b"old" if name != "TRAIN_YE.TXT" else b"planted")
+        real_lstat, real_move, real_stat = _Dir.lstat, _Dir.move, Path.stat
+        # TRAIN_YE.TXT's change time, before the staging manifest's.
+        then = 1_000_000_000
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> Any:
+            found = real_lstat(self, read(self, name))
+            if found is not None and self.path == tmp_path and name == "TRAIN_YE.TXT":
+                return _Changed(found, st_ctime_ns=then)
+            return found
+
+        def stat_(self: Path, *, follow_symlinks: bool = True) -> Any:
+            found = real_stat(self, follow_symlinks=follow_symlinks)
+            return _Changed(found, st_ctime_ns=then) if self.name == "TRAIN_YE.TXT" else found
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+            if dst.path == tmp_path and dst_name == "A.json":
+                (tmp_path / "theirs").write_bytes(b"theirs")
+                os.replace(tmp_path / "theirs", tmp_path / "B.json")
+                os.rename(tmp_path / "TRAIN_YE.TXT", tmp_path / "training_notes.txt")
+
+        urls = {name: f"https://storage/{name}" for name in ("A.json", "B.json", "TRAIN_YE.TXT")}
+        service_client, _, _ = _clients(_urls_response(urls))
+
+        with (
+            _patched(service_client, dict.fromkeys(urls.values(), b"new")),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+            patch.object(Path, "stat", stat_),
+            pytest.raises(WeightsDownloadError, match="no longer lists it under that name"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        assert (tmp_path / "training_notes.txt").read_bytes() == b"planted"
+        assert (tmp_path / "B.json").read_bytes() == b"new"
+
+    @pytest.mark.parametrize("change", ["reuse", "rename", "link", "same tick"])
+    def test_an_entry_changed_since_its_directory_was_listed_is_not_taken_for_it(
+        self, tmp_path: Path, file_ops_mode: bool, change: str
+    ):
+        # TRAIN_YE.TXT is listed, with its number, as A.json goes in. Then another user
+        # deletes it and makes training_notes.txt, which the filesystem gives the number
+        # it had ("reuse", as ext4 can); renames it to training_notes.txt; or deletes it,
+        # where training_notes.txt is another name of the file ("link"). An SMB server
+        # with "mangling method = hash" and "mangling char = _" then reads TRAIN_YE.TXT as
+        # training_notes.txt: an entry with the number listed under the name, but whose
+        # change time is not the one TRAIN_YE.TXT had when the destinations were checked.
+        # The directory is listed again, and does not list it: training_notes.txt is not
+        # replaced. Also where the change time is the same, but that of the staging
+        # manifest too ("same tick": renamed as the manifest was written, where times are
+        # kept in coarse ticks), which then does not tell.
+        (tmp_path / "A.json").write_bytes(b"old")
+        if change == "link":
+            (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+            os.link(tmp_path / "training_notes.txt", tmp_path / "TRAIN_YE.TXT")
+        else:
+            (tmp_path / "TRAIN_YE.TXT").write_bytes(b"planted")
+        number = (tmp_path / "TRAIN_YE.TXT").lstat().st_ino
+        # TRAIN_YE.TXT's change time when the destinations are checked, before the staging
+        # manifest's; and the manifest's own, for "same tick".
+        then, tick = 1_000_000_000, 2_000_000_000
+        checked = tick if change == "same tick" else then
+        real_lstat, real_move, real_stat = _Dir.lstat, _Dir.move, Path.stat
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def lstat(self: _Dir, name: str) -> Any:
+            found = real_lstat(self, read(self, name))
+            if found is not None and self.path == tmp_path and name == "TRAIN_YE.TXT":
+                if change == "same tick" or read(self, name) == name:
+                    return _Changed(found, st_ctime_ns=checked)
+                # Changed since, at the time it was changed; under the number it had.
+                return _Changed(found, st_ino=number)
+            if found is not None and change == "same tick" and name == "manifest.json":
+                return _Changed(found, st_ctime_ns=tick)
+            return found
+
+        def stat_(self: Path, *, follow_symlinks: bool = True) -> Any:
+            found = real_stat(self, follow_symlinks=follow_symlinks)
+            if self == tmp_path / "TRAIN_YE.TXT":
+                return _Changed(found, st_ctime_ns=checked)
+            return found
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+            if dst.path == tmp_path and dst_name == "A.json":
+                if change == "reuse":
+                    (tmp_path / "TRAIN_YE.TXT").unlink()
+                    (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+                elif change == "link":
+                    (tmp_path / "TRAIN_YE.TXT").unlink()
+                else:
+                    os.rename(tmp_path / "TRAIN_YE.TXT", tmp_path / "training_notes.txt")
+
+        urls = {"A.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+            patch.object(Path, "stat", stat_),
+            pytest.raises(WeightsDownloadError, match="no longer lists it under that name"),
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        theirs = b"theirs" if change in ("reuse", "link") else b"planted"
+        assert (tmp_path / "training_notes.txt").read_bytes() == theirs
+        assert not (tmp_path / "TRAIN_YE.TXT").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="st_ctime is the creation time")
+    @pytest.mark.parametrize("change", ["rename", "unlink a link", "link"])
+    def test_a_change_to_an_entry_gives_it_a_later_change_time(self, tmp_path: Path, change: str):
+        # What the listing of a directory is taken for, as files are moved in (see
+        # above), relies on it where Python gives a change time: a file renamed (Linux
+        # gives it one, but not every system: see the docs), or given another name or
+        # one removed (as POSIX says), has a later change time.
+        if change == "rename" and sys.platform != "linux":
+            pytest.skip("not every system gives a file renamed a change time")
+        (tmp_path / "a").write_bytes(b"a")
+        if change == "unlink a link":
+            os.link(tmp_path / "a", tmp_path / "b")
+        before = (tmp_path / "a").lstat()
+        _wait_for_the_clock(tmp_path)
+        if change == "rename":
+            os.rename(tmp_path / "a", tmp_path / "c")
+        elif change == "link":
+            os.link(tmp_path / "a", tmp_path / "c")
+        else:
+            (tmp_path / "b").unlink()
+        after = (tmp_path / ("c" if change == "rename" else "a")).lstat()
+        assert after.st_ino == before.st_ino
+        assert after.st_ctime_ns > before.st_ctime_ns
+
+    def test_lookups_are_taken_to_show_what_is_there_only_on_filesystems_stored_here(
+        self, tmp_path: Path
+    ):
+        # By the filesystem's type, as stat -f tells it, through a path or a descriptor;
+        # not on /proc, or a path that cannot be looked up.
+        if not sys.platform.startswith("linux"):
+            pytest.skip("Linux filesystem types")
+        for directory, expected in ((tmp_path, None), (Path("/proc"), False)):
+            shown = subprocess.run(
+                ["stat", "-f", "-c", "%t", str(directory)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            local = int(shown, 16) in _download._LOCAL_FS_TYPES
+            assert expected is None or local == expected
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                assert _download._lookups_fresh(fd) == local
+            finally:
+                os.close(fd)
+            assert _download._lookups_fresh(directory) == local
+        assert not _download._lookups_fresh(tmp_path / "gone")
+
+    def test_an_entry_a_client_kept_the_details_of_is_not_taken_for_it(
+        self, tmp_path: Path, file_ops_mode: bool
+    ):
+        # A cifs mount (default actimeo=1) of an SMB server with "mangling method = hash"
+        # (see test_an_entry_changed_since_its_directory_was_listed_is_not_taken_for_it).
+        # Listing a directory makes the client keep the details of every entry listed
+        # (cifs_prime_dcache), and a lookup within actimeo gives them without asking the
+        # server. Another client removes TRAIN_YE.TXT on the server right after A.json
+        # goes in (after the directory was listed for it); a lookup of TRAIN_YE.TXT then
+        # still gives its details as listed, unchanged since the destinations were
+        # checked, while the server reads the name as training_notes.txt. Not stored on
+        # this machine, the directory is listed again for TRAIN_YE.TXT, which it no longer
+        # lists: training_notes.txt is not moved aside.
+        (tmp_path / "A.json").write_bytes(b"old")
+        (tmp_path / "TRAIN_YE.TXT").write_bytes(b"planted")
+        (tmp_path / "training_notes.txt").write_bytes(b"theirs")
+        _wait_for_the_clock(tmp_path)
+        real_lstat, real_move = _Dir.lstat, _Dir.move
+        real_scan_numbered = _download._scan_numbered
+        kept: dict[str, os.stat_result] = {}
+
+        def read(directory: _Dir, name: str) -> str:
+            gone = not (tmp_path / "TRAIN_YE.TXT").exists()
+            if directory.path == tmp_path and name == "TRAIN_YE.TXT" and gone:
+                return "training_notes.txt"
+            return name
+
+        def scan_numbered(directory: Path | int) -> dict[str, int | None]:
+            listed = real_scan_numbered(directory)
+            if os.path.samestat(os.stat(directory), os.stat(tmp_path)):
+                for entry in listed:
+                    kept[entry] = os.lstat(tmp_path / entry)
+            return listed
+
+        def lstat(self: _Dir, name: str) -> os.stat_result | None:
+            if self.path == tmp_path and name in kept:
+                return kept[name]
+            return real_lstat(self, read(self, name))
+
+        def move(self: _Dir, name: str, dst: _Dir, dst_name: str) -> None:
+            # The client's own renames drop what it kept of the names they move.
+            for directory, entry in ((self, name), (dst, dst_name)):
+                if directory.path == tmp_path:
+                    kept.pop(entry, None)
+            real_move(self, read(self, name), dst, read(dst, dst_name))
+            if dst.path == tmp_path and dst_name == "A.json":
+                (tmp_path / "TRAIN_YE.TXT").unlink()  # By another client, on the server.
+
+        urls = {"A.json": "https://storage/a", "TRAIN_YE.TXT": "https://storage/b"}
+        service_client, _, _ = _clients(_urls_response(urls))
+        bodies = {"https://storage/a": b"new", "https://storage/b": b"new"}
+        asked: list[os.stat_result] = []
+
+        def lookups_fresh(directory: Path | int) -> bool:
+            asked.append(os.stat(directory))
+            return False
+
+        with (
+            _patched(service_client, bodies),
+            patch.object(_Dir, "lstat", lstat),
+            patch.object(_Dir, "move", move),
+            patch.object(_download, "_scan_numbered", scan_numbered),
+            patch.object(_download, "_lookups_fresh", lookups_fresh),
+            pytest.raises(
+                WeightsDownloadError, match="no longer lists it under that name"
+            ) as raised,
+        ):
+            download(tinker_path=EXTERNAL_PATH, output_dir=str(tmp_path))
+
+        (directory,) = asked
+        assert os.path.samestat(directory, os.stat(tmp_path))
+        assert f"{tmp_path / 'TRAIN_YE.TXT'} was there when the download started" in str(
+            raised.value
+        )
+        assert (tmp_path / "training_notes.txt").read_bytes() == b"theirs"
 
     @pytest.mark.parametrize("fails", ["once", "twice", "not permitted"])
     def test_a_file_there_before_is_replaced_only_if_its_directory_lists_it_again(
@@ -5619,6 +6564,41 @@ class TestExternalWeights:
             patch.object(_download.ctypes, "CDLL", lambda name, use_errno: Libc()),
         ):
             assert _download._owners_made_up(7) is made_up
+
+    @pytest.mark.parametrize(
+        ("result", "flags", "name", "fresh"),
+        [
+            (0, _download._MNT_LOCAL, b"apfs", True),
+            (0, _download._MNT_LOCAL, b"hfs", True),
+            (0, 0, b"smbfs", False),
+            (0, 0, b"nfs", False),
+            (0, _download._MNT_LOCAL, b"msdos", False),
+            (0, _download._MNT_LOCAL, b"macfuse", False),
+            (0, 0, b"apfs", False),
+            (-1, _download._MNT_LOCAL, b"apfs", False),
+        ],
+        ids=["apfs", "hfs", "smbfs", "nfs", "msdos", "fuse", "not-local", "failed"],
+    )
+    def test_whether_lookups_show_what_is_there_is_told_by_statfs_on_macos(
+        self, file_ops_mode: bool, result: int, flags: int, name: bytes, fresh: bool
+    ):
+        # Only on a filesystem stored on this machine (MNT_LOCAL) of a type whose lookups
+        # the kernel answers itself (f_fstypename); a path is not told (see _lookups_fresh).
+        def fstatfs(fd: int, found: Any) -> int:
+            assert fd == 7
+            found._obj.f_flags, found._obj.f_names = flags, name
+            return result
+
+        class Libc:
+            def __getitem__(self, symbol: str) -> Any:
+                return fstatfs
+
+        with (
+            patch.object(_download.sys, "platform", "darwin"),
+            patch.object(_download.ctypes, "CDLL", lambda name, use_errno: Libc()),
+        ):
+            assert _download._lookups_fresh(7) is fresh
+            assert _download._lookups_fresh(Path("/")) is False
 
     @pytest.mark.parametrize(
         ("mode", "staging_mode", "dirs", "name", "refused"),
@@ -12161,6 +13141,7 @@ class TestOnMacOS:
             assert found.f_flags & _download._MNT_LOCAL
             assert not _download._server_decides_access(directory._fd)
             assert not _download._owners_made_up(directory._fd)
+            assert _download._lookups_fresh(directory._fd)
 
     def test_the_entries_of_an_acl_that_apply_to_a_directory_are_told(self, tmp_path: Path):
         directory = tmp_path / "d"
