@@ -477,8 +477,9 @@ async def main(config: Config) -> None:
             metrics.update({f"train/{k}": v for k, v in train_result.metrics.items()})
 
         if i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch):
+            # Batch i_batch is already applied: resume at the next one.
             path_dict = await checkpoint_mgr.save_periodic_async(
-                step=i_batch, loop_state={"batch": i_batch}
+                step=i_batch, loop_state={"batch": i_batch + 1}
             )
             sampling_client = training_client.create_sampling_client(
                 path_dict["sampler_path"]
