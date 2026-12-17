@@ -11172,9 +11172,12 @@ class TestTrainingAndSamplerCheckpoints:
         service_client.create_training_client_from_state.side_effect = RuntimeError("expired")
 
         with _patched(service_client, {}):
-            with pytest.raises(WeightsDownloadError, match="Failed to export"):
+            with pytest.raises(WeightsDownloadError, match="Failed to export") as excinfo:
                 download(tinker_path=SAMPLER_PATH, output_dir=str(tmp_path))
 
+        # The underlying error is in the message, for callers that show only that.
+        assert "RuntimeError: expired" in str(excinfo.value)
+        assert "training session" in str(excinfo.value)
         rest_client.delete_checkpoint_from_tinker_path.assert_not_called()
         service_client.close.assert_called_once_with("errored")
 

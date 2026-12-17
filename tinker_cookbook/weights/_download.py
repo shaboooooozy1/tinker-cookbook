@@ -303,8 +303,10 @@ def _export_and_download(
         )
     except Exception as e:
         raise WeightsDownloadError(
-            f"Failed to export {tinker_path!r} for download. "
-            "Check that the checkpoint path is valid and the checkpoint has not expired."
+            f"Failed to export {tinker_path!r} for download ({type(e).__name__}: {e}). "
+            "Exporting starts a short training session on the checkpoint's base model: "
+            "check that the checkpoint path is valid, the checkpoint has not expired, "
+            "and you can start a training session on that model."
         ) from e
 
     try:
