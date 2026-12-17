@@ -151,6 +151,8 @@ async def cli_main(cli_config: CLIConfig) -> None:
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,
         topk=cli_config.topk,
+        # topk=0 is the importance-sampling fallback; its datums carry advantages, not weights.
+        loss_fn="cross_entropy" if cli_config.topk > 0 else "importance_sampling",
         reverse=cli_config.reverse,
         teacher_sync_every=cli_config.teacher_sync_every,
         max_context_length=cli_config.max_context_length,
