@@ -14,6 +14,7 @@ from tinker_cookbook.recipes.true_thinking_score.tts import (
     is_self_verification_step,
     perturb_numbers,
     segment_cot_steps,
+    split_reasoning,
 )
 
 
@@ -144,6 +145,21 @@ class TestIsSelfVerification:
     def test_non_verification(self):
         assert not is_self_verification_step("The sum of 1 to 10 is 55")
         assert not is_self_verification_step("Using the formula n*(n+1)/2")
+
+
+class TestSplitReasoning:
+    def test_full_think_block(self):
+        cot = "<think>\nAdd 2 and 2.\n</think>\n\nThe answer is 4."
+        assert split_reasoning(cot) == ("Add 2 and 2.", "The answer is 4.")
+
+    def test_prefilled_think_tag(self):
+        # Qwen3.5 puts <think>\n in the prompt, so the sample has only the closing tag.
+        cot = "Add 2 and 2.\n</think>\n\nThe answer is 4."
+        assert split_reasoning(cot) == ("Add 2 and 2.", "The answer is 4.")
+
+    def test_no_think_tags(self):
+        cot = "Add 2 and 2 to get 4."
+        assert split_reasoning(cot) == (cot, "")
 
 
 class _CharTokenizer:

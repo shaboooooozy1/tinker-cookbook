@@ -474,6 +474,24 @@ async def compute_tts_for_cot(
     )
 
 
+def split_reasoning(cot_text: str) -> tuple[str, str]:
+    """Split a sampled completion into (reasoning, final answer).
+
+    Renderers that prefill ``<think>`` in the generation prompt (e.g. Qwen3.5)
+    sample text with no opening tag: the reasoning ends at ``</think>``.
+    """
+    # Extract thinking content from <think>...</think> tags (Qwen3 format)
+    think_match = re.search(r"<think>(.*?)</think>", cot_text, re.DOTALL)
+    if think_match:
+        return think_match.group(1).strip(), cot_text[think_match.end() :].strip()
+    if "</think>" in cot_text:
+        # The prompt opened <think>, so the sample starts inside the reasoning.
+        reasoning, _, final_part = cot_text.partition("</think>")
+        return reasoning.strip(), final_part.strip()
+    # No think tags - treat entire output as reasoning
+    return cot_text, ""
+
+
 async def generate_cot_and_compute_tts(
     service_client: tinker.ServiceClient,
     model_name: str,
@@ -532,15 +550,7 @@ async def generate_cot_and_compute_tts(
     cot_text: str = cot_text_raw
     logger.info(f"Generated {len(cot_tokens)} tokens of CoT")
 
-    # Extract thinking content from <think>...</think> tags (Qwen3 format)
-    think_match = re.search(r"<think>(.*?)</think>", cot_text, re.DOTALL)
-    if think_match:
-        thinking_text = think_match.group(1).strip()
-        final_part = cot_text[think_match.end() :].strip()
-    else:
-        # No think tags - treat entire output as reasoning
-        thinking_text = cot_text
-        final_part = ""
+    thinking_text, final_part = split_reasoning(cot_text)
 
     logger.info(f"CoT: {len(thinking_text)} chars")
     if final_part:
