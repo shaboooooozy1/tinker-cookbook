@@ -9,7 +9,7 @@ If you have an agent or application built on LiteLLM (or frameworks that use it,
 1. **Run your existing code against Tinker** without rewriting it to use the Tinker SDK directly
 2. **Get raw token IDs** from every request, which you can feed into Tinker's training APIs for supervised learning or RL
 
-Tinker also offers an [OpenAI-compatible endpoint](/compatible-apis/openai), which works with LiteLLM out of the box. However, the native `SamplingClient` used by this integration provides better performance.
+Tinker also offers an [OpenAI-compatible endpoint](https://tinker-docs.thinkingmachines.ai/tinker/compatible-apis/openai/), which works with LiteLLM out of the box. However, the native `SamplingClient` used by this integration provides better performance.
 
 ## Setup
 
@@ -19,7 +19,7 @@ This integration requires `litellm` as an additional dependency. From the tinker
 uv pip install -e ".[litellm]"
 ```
 
-You also need a `TINKER_API_KEY` — see [Getting an API key](https://tinker-docs.thinkingmachines.ai/install#getting-an-api-key).
+You also need a `TINKER_API_KEY` — see [Getting an API key](https://tinker-docs.thinkingmachines.ai/tinker/quickstart/#getting-an-api-key).
 
 ## Quick start
 
@@ -35,7 +35,7 @@ register_litellm_provider()
 response = await litellm.acompletion(
     model="tinker/my-label",
     messages=[{"role": "user", "content": "Hello!"}],
-    base_model="Qwen/Qwen3-4B-Instruct-2507",
+    base_model="Qwen/Qwen3.5-4B",
     temperature=0.7,
     max_tokens=256,
 )
@@ -47,18 +47,18 @@ print(response.choices[0].message.content)
 
 LiteLLM uses the `model` parameter to decide which provider handles the request. The `tinker/` prefix routes to this provider — everything after the prefix is an arbitrary label that appears in the response metadata (it does **not** select the model).
 
-The actual model is determined by `base_model`, which is passed directly to Tinker's `ServiceClient.create_sampling_client(base_model=...)`. This must be a model name from Tinker's [model lineup](https://tinker-docs.thinkingmachines.ai/model-lineup), e.g.:
+The actual model is determined by `base_model`, which is passed directly to Tinker's `ServiceClient.create_sampling_client(base_model=...)`. This must be a model name from Tinker's [model lineup](https://tinker-docs.thinkingmachines.ai/tinker/models/), e.g.:
 
-- `Qwen/Qwen3-4B-Instruct-2507`
-- `meta-llama/Llama-3.1-8B-Instruct`
-- `moonshotai/Kimi-K2.5`
+- `Qwen/Qwen3.5-4B`
+- `Qwen/Qwen3.5-9B`
+- `moonshotai/Kimi-K2.6`
 
 You can list available models with:
 
 ```python
 import tinker
-service = tinker.ServiceClient()
-for m in service.get_server_capabilities().supported_models:
+rest_client = tinker.RestClient()
+for m in rest_client.get_server_capabilities().result().supported_models:
     print(m.model_name)
 ```
 
@@ -76,7 +76,7 @@ provider = register_litellm_provider()
 service = tinker.ServiceClient()
 sampler = service.create_sampling_client(
     model_path="tinker://<experiment-id>/sampler_weights/000080"
-)
+).result()
 
 # The provider reads the base model from the sampling client automatically
 # to resolve the correct renderer and tokenizer.
@@ -87,11 +87,11 @@ provider.set_client(sampler)
 response = await litellm.acompletion(
     model="tinker/my-finetuned",
     messages=[{"role": "user", "content": "Hello!"}],
-    base_model="Qwen/Qwen3-4B-Instruct-2507",
+    base_model="Qwen/Qwen3.5-4B",
 )
 ```
 
-See [Saving and loading weights](https://tinker-docs.thinkingmachines.ai/save-load) for how to obtain checkpoint paths.
+See [Saving and loading weights](https://tinker-docs.thinkingmachines.ai/cookbook/storage/) for how to obtain checkpoint paths.
 
 ### Custom Tinker deployments
 
@@ -112,7 +112,7 @@ The key feature of this integration is token-level access for training workflows
 response = await litellm.acompletion(
     model="tinker/my-label",
     messages=messages,
-    base_model="Qwen/Qwen3-4B-Instruct-2507",
+    base_model="Qwen/Qwen3.5-4B",
 )
 
 # Raw token IDs are in provider_specific_fields
@@ -128,7 +128,7 @@ completion_token_ids = fields["completion_token_ids"]  # list[int]
 | LiteLLM parameter | Description |
 |---|---|
 | `model` | Must start with `tinker/` to route to this provider. The rest is a label for the response metadata. |
-| `base_model` | **Required.** Tinker model name passed to `create_sampling_client()`. See [model lineup](https://tinker-docs.thinkingmachines.ai/model-lineup). |
+| `base_model` | **Required.** Tinker model name passed to `create_sampling_client()`. See [model lineup](https://tinker-docs.thinkingmachines.ai/tinker/models/). |
 | `temperature` | Sampling temperature |
 | `max_tokens` / `max_completion_tokens` | Maximum tokens to generate |
 | `top_p` | Nucleus sampling parameter |
@@ -138,13 +138,13 @@ completion_token_ids = fields["completion_token_ids"]  # list[int]
 
 ## Tool calling
 
-Tool declarations are supported for models whose renderers implement `create_conversation_prefix_with_tools` (Qwen3, DeepSeek V3, Kimi K2/K2.5, GPT-OSS):
+Tool declarations are supported for models whose renderers implement `create_conversation_prefix_with_tools` (Qwen3, DeepSeek V3, Kimi K2/K2.6/K3.1-Pro, GPT-OSS):
 
 ```python
 response = await litellm.acompletion(
     model="tinker/my-agent",
     messages=[{"role": "user", "content": "What's the weather in SF?"}],
-    base_model="Qwen/Qwen3-4B-Instruct-2507",
+    base_model="Qwen/Qwen3.5-4B",
     tools=[{
         "type": "function",
         "function": {

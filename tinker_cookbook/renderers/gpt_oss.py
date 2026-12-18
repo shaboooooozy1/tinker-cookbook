@@ -10,8 +10,10 @@ import torch
 
 from tinker_cookbook.exceptions import RendererError
 from tinker_cookbook.renderers.base import (
+    UNTERMINATED_TOOL_BLOCK_ERROR,
     ContentPart,
     Message,
+    ParseTermination,
     RenderContext,
     RenderedMessage,
     Renderer,
@@ -198,6 +200,20 @@ class GptOssRenderer(Renderer):
         reasoning_effort: str | None = None,
         current_date: str | None = None,
     ):
+        """Initialize the GptOss Harmony renderer.
+
+        Args:
+            tokenizer (Tokenizer): The tokenizer to use for encoding.
+            use_system_prompt (bool): When True, prepends OpenAI's system prompt with
+                date and reasoning effort settings. Requires reasoning_effort to be set.
+            reasoning_effort (str | None): Reasoning effort level (e.g. "high", "medium").
+                Must be set if and only if use_system_prompt is True.
+            current_date (str | None): Override for the current date in the system prompt.
+                If None, uses today's date. Set to a fixed value for deterministic prompts.
+
+        Raises:
+            AssertionError: If use_system_prompt and reasoning_effort are inconsistent.
+        """
         super().__init__(tokenizer)
         self.use_system_prompt = use_system_prompt
         self.reasoning_effort = reasoning_effort
@@ -210,6 +226,19 @@ class GptOssRenderer(Renderer):
     _INTERNAL_SYSTEM_ROLE = "_gptoss_internal_system"
 
     def render_message(self, message: Message, ctx: RenderContext) -> RenderedMessage:
+        """Render a chat message into Harmony wire format token chunks.
+
+        Routes messages to the appropriate Harmony channel (analysis, commentary,
+        or final) based on content type. Handles system-to-developer role mapping,
+        tool call rendering, and proper end tokens (``<|return|>`` vs ``<|end|>``).
+
+        Args:
+            message (Message): The chat message to render.
+            ctx (RenderContext): Positional context including index and is_last flag.
+
+        Returns:
+            RenderedMessage: Header and output token chunks in Harmony wire format.
+        """
         role = message["role"]
 
         # Handle tool result messages (role="tool")
@@ -386,7 +415,16 @@ class GptOssRenderer(Renderer):
     def build_generation_prompt(
         self, messages: list[Message], role: Role = "assistant", prefill: str | None = None
     ) -> tinker.ModelInput:
-        """Build generation prompt, prepending system message if configured."""
+        """Build generation prompt, prepending system message if configured.
+
+        Args:
+            messages (list[Message]): The conversation messages.
+            role (Role): The role for the generation prompt (default "assistant").
+            prefill (str | None): Optional prefill text to append after the prompt header.
+
+        Returns:
+            tinker.ModelInput: The tokenized model input ready for sampling.
+        """
         self._warn_if_user_system_message(messages)
         system_msg = self._get_system_message()
         if system_msg:
@@ -398,7 +436,16 @@ class GptOssRenderer(Renderer):
         messages: list[Message],
         train_on_what: TrainOnWhat = TrainOnWhat.LAST_ASSISTANT_MESSAGE,
     ) -> tuple[tinker.ModelInput, torch.Tensor]:
-        """Build supervised example, prepending system message if configured."""
+        """Build supervised example, prepending system message if configured.
+
+        Args:
+            messages (list[Message]): The conversation messages for supervised training.
+            train_on_what (TrainOnWhat): Which message tokens to assign training weight.
+
+        Returns:
+            tuple[tinker.ModelInput, torch.Tensor]: The tokenized model input and
+                per-token weight tensor.
+        """
         self._warn_if_user_system_message(messages)
         system_msg = self._get_system_message()
         if system_msg:
@@ -418,16 +465,40 @@ class GptOssRenderer(Renderer):
         return res[0]
 
     def get_stop_sequences(self) -> list[int]:
-        # Both <|return|> and <|call|> are stop tokens
-        # <|return|> for normal completion, <|call|> for tool calls
+        """Return stop sequences for GptOss Harmony generation.
+
+        Both ``<|return|>`` (normal completion) and ``<|call|>`` (tool call) are
+        stop tokens, as generation should halt at either boundary.
+
+        Returns:
+            list[int]: Two-element list containing the return and call token IDs.
+        """
         return [self._return_token, self._call_token]
 
-    def parse_response(self, response: list[int]) -> tuple[Message, bool]:
+    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
+        """Parse sampled token IDs back into an assistant Message.
+
+        Finds the ``<|return|>`` or ``<|call|>`` stop token, decodes the preceding
+        tokens, and parses Harmony channel structure into ThinkingPart (analysis),
+        TextPart (final/commentary), and ToolCall objects.
+
+        Args:
+            response (list[int]): Raw token IDs from the sampler.
+
+        Returns:
+            tuple[Message, ParseTermination]: ``STOP_SEQUENCE`` if a
+                ``<|return|>`` or ``<|call|>`` stop token was found,
+                ``MALFORMED`` otherwise.
+
+        Raises:
+            RendererError: If multiple ``<|call|>`` or ``<|return|>`` tokens are found,
+                indicating incorrect stop token configuration during sampling.
+        """
         call_count = response.count(self._call_token)
         return_count = response.count(self._return_token)
         if call_count == 0 and return_count == 0:
             str_response = str(self.tokenizer.decode(response))
-            return Message(role="assistant", content=str_response), False
+            return Message(role="assistant", content=str_response), ParseTermination.MALFORMED
         if call_count > 1:
             raise RendererError(
                 f"When parsing response, expected at most 1 <|call|> token, but got {call_count}. "
@@ -448,6 +519,9 @@ class GptOssRenderer(Renderer):
         assert stop_idx is not None
         str_response = str(self.tokenizer.decode(response[:stop_idx]))
         parts, tool_calls, unparsed = self._parse_harmony_output(str_response)
+        dangling = self._detect_dangling_tool_block(str_response, tool_calls, unparsed)
+        if dangling is not None:
+            unparsed = [*unparsed, dangling]
         content: list[ContentPart] | str = parts if parts else str_response
 
         message: Message = {"role": "assistant", "content": content}
@@ -456,7 +530,7 @@ class GptOssRenderer(Renderer):
         if unparsed:
             message["unparsed_tool_calls"] = unparsed
 
-        return message, True
+        return message, ParseTermination.STOP_SEQUENCE
 
     def parse_truncated_response(
         self, response: list[int], prompt: tinker.ModelInput | None = None
@@ -531,6 +605,32 @@ class GptOssRenderer(Renderer):
                 result["name"] = message["name"]
 
         return result
+
+    @staticmethod
+    def _detect_dangling_tool_block(
+        content: str, tool_calls: list[ToolCall], unparsed: list[UnparsedToolCall]
+    ) -> UnparsedToolCall | None:
+        """Detect a Harmony tool-call header that produced no tool call.
+
+        A ``to=functions.<name>`` recipient header can terminate cleanly (a
+        ``<|return|>`` fired, or the arguments body is empty / the
+        ``<|message|>`` marker never arrived) without ``_parse_harmony_output``
+        producing a ToolCall or UnparsedToolCall for it — the tool-call intent
+        silently degrades to plain text. Compare the number of tool-call
+        headers in the raw text against the parses actually produced.
+        """
+        intents = content.count("to=functions.")
+        if intents <= len(tool_calls) + len(unparsed):
+            return None
+        start = content.rfind("<|start|>")
+        raw_text = content[start:] if start != -1 else content
+        return UnparsedToolCall(
+            raw_text=raw_text,
+            error=(
+                f"{UNTERMINATED_TOOL_BLOCK_ERROR}: 'to=functions.' tool-call header "
+                "without a parsable arguments payload"
+            ),
+        )
 
     def _parse_harmony_output(
         self, content: str

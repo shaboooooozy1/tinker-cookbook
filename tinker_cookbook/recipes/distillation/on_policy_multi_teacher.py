@@ -3,13 +3,13 @@ Multi-teacher on-policy distillation example.
 
 This script demonstrates on-policy distillation with multiple datasets and
 different teacher models for each dataset. It uses:
-- DeepMath dataset with Qwen3-32B as teacher
-- Tulu3 dataset with Qwen3-235B-A22B-Instruct-2507 as teacher
-- Qwen3-8B as student model
-- qwen3_instruct renderer
+- DeepMath dataset with Qwen3.8-27B as teacher
+- Tulu3 dataset with Qwen3.5-397B-A17B as teacher
+- Qwen3.5-9B as student model
 
 Example usage:
     python -m tinker_cookbook.recipes.distillation.on_policy_multi_teacher \
+        model_name=Qwen/Qwen3.5-9B \
         learning_rate=1e-4 \
         deepmath_groups_per_batch=256 \
         tulu3_groups_per_batch=256 \
@@ -42,15 +42,15 @@ class CLIConfig:
     """Command-line configuration for multi-teacher on-policy distillation."""
 
     # Model configuration
-    model_name: str = "Qwen/Qwen3-8B"  # Student model
+    model_name: str = "Qwen/Qwen3.5-9B"  # Student model
     lora_rank: int = 128
     renderer_name: str | None = None
     load_checkpoint_path: str | None = None  # Student checkpoint
 
     # Teacher configurations
-    deepmath_teacher_model: str = "Qwen/Qwen3-32B"
+    deepmath_teacher_model: str = "Qwen/Qwen3.8-27B"
     deepmath_teacher_checkpoint: str | None = None
-    tulu3_teacher_model: str = "Qwen/Qwen3-235B-A22B-Instruct-2507"
+    tulu3_teacher_model: str = "Qwen/Qwen3.5-397B-A17B"
     tulu3_teacher_checkpoint: str | None = None
 
     # Dataset configuration
@@ -77,6 +77,9 @@ class CLIConfig:
     log_path: str | None = None
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name, or the
+    # generated run name when wandb_name is unset.
+    session_name: str | None = None
     compute_post_kl: bool = False
 
     # Evaluation and checkpointing
@@ -111,7 +114,7 @@ async def cli_main(cli_config: CLIConfig):
             f"dm{cli_config.deepmath_groups_per_batch}-t3{cli_config.tulu3_groups_per_batch}-"
             f"{datetime.now().strftime('%Y-%m-%d-%H-%M')}"
         )
-        log_path = f"/tmp/tinker-examples/distillation/{run_name}"
+        log_path = cli_utils.runs_path("distillation", run_name)
 
     # Create wandb name if not specified
     if cli_config.wandb_name is not None:
@@ -163,6 +166,7 @@ async def cli_main(cli_config: CLIConfig):
 
     # Create full config with both datasets
     config = train_on_policy.Config(
+        recipe_name="recipe_distillation_on_policy_multi_teacher",
         learning_rate=cli_config.learning_rate,
         dataset_configs=[deepmath_dataset_config, tulu3_dataset_config],
         model_name=cli_config.model_name,
@@ -176,6 +180,7 @@ async def cli_main(cli_config: CLIConfig):
         loss_fn_config=cli_config.loss_fn_config,
         wandb_project=cli_config.wandb_project,
         wandb_name=wandb_name,
+        session_name=cli_config.session_name or wandb_name,
         log_path=log_path,
         base_url=cli_config.base_url,
         load_checkpoint_path=cli_config.load_checkpoint_path,

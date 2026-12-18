@@ -7,18 +7,19 @@ Avoid importing AutoImageProcessor and BaseImageProcessor until runtime, because
 
 from __future__ import annotations
 
-import logging
 import os
 from functools import cache
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from PIL import Image
 
+from tinker_cookbook.tokenizer_utils import is_tml_renderers_model
+
 if TYPE_CHECKING:
     # this import takes a few seconds, so avoid it on the module import when possible
     from transformers.image_processing_utils import BaseImageProcessor
 
-    ImageProcessor: TypeAlias = BaseImageProcessor
+    ImageProcessor: TypeAlias = BaseImageProcessor | None
 else:
     # make it importable from other files as a type in runtime
     ImageProcessor: TypeAlias = Any
@@ -26,9 +27,13 @@ else:
 
 @cache
 def get_image_processor(model_name: str) -> ImageProcessor:
-    model_name = model_name.split(":")[0]
+    model_name = model_name.split(":", 1)[0]
 
-    import transformers
+    # tml-renderers models tokenize images inside the wheel and their
+    # renderers take no image processor.
+    if is_tml_renderers_model(model_name):
+        return None
+
     from transformers.models.auto.image_processing_auto import AutoImageProcessor
 
     kwargs: dict[str, Any] = {}
@@ -38,22 +43,60 @@ def get_image_processor(model_name: str) -> ImageProcessor:
     if model_name == "moonshotai/Kimi-K2.5":
         kwargs["trust_remote_code"] = True
         kwargs["revision"] = "3367c8d1c68584429fab7faf845a32d5195b6ac1"
+    elif model_name == "moonshotai/Kimi-K2.6":
+        kwargs["trust_remote_code"] = True
+        kwargs["revision"] = "b5aabbfb20227ed42becbf5541dbffd213942c58"
+    elif model_name == "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16":
+        kwargs["trust_remote_code"] = True
+        kwargs["revision"] = "533d66230b6e75518bf32d2d7a7b95a24c3dd517"
 
-    processor = AutoImageProcessor.from_pretrained(model_name, use_fast=True, **kwargs)
-
-    if not getattr(processor, "is_fast", False) and tuple(
-        int(x) for x in transformers.__version__.split(".")[:2]
-    ) < (5, 0):
-        logging.getLogger(__name__).warning(
-            "Loaded a slow (non-fast) image processor on transformers <5.0. "
-            "The slow Qwen2VLImageProcessor has a known bug that ignores the model's "
-            "min_pixels/max_pixels config, producing wrong image token counts. "
-            "This causes 'Expected N tokens, got M from image' errors from the Tinker server. "
-            "Upgrade to transformers >=5.0 or install torchvision to enable the fast processor. "
-            "See https://github.com/huggingface/transformers/issues/42910"
-        )
+    processor = AutoImageProcessor.from_pretrained(model_name, **kwargs)
 
     return processor
+
+
+def image_to_data_uri(image: Any) -> str:
+    """Materialize a local image into a base64 ``data:`` URI: PNG if it has transparency, else JPEG.
+
+    Accepts a ``PIL.Image.Image``, a ``data:`` URI (returned unchanged), or a local file
+    path / ``file://`` URI. Remote URLs (``http(s)``, ``gs``, ``s3``, ...) are refused:
+    callers should materialize remote assets into local inputs (files or in-memory base64 data) first.
+    """
+    import base64
+    import io
+    from pathlib import Path
+    from urllib.parse import unquote, urlparse
+
+    def open_local_image(path: Path) -> Image.Image:
+        with Image.open(path.expanduser()) as opened:
+            return opened.copy()
+
+    if isinstance(image, Image.Image):
+        pil_image = image
+    elif isinstance(image, str):
+        if image.startswith("data:"):
+            return image
+        parsed = urlparse(image)
+        if parsed.scheme == "":
+            pil_image = open_local_image(Path(image))
+        elif parsed.scheme == "file" and parsed.netloc in ("", "localhost"):
+            pil_image = open_local_image(Path(unquote(parsed.path)))
+        else:
+            raise ValueError(
+                f"does not fetch remote image URLs (scheme {parsed.scheme!r}); materialize "
+                f"{image!r} into a PIL image, a local path, or a base64 data: URI first"
+            )
+    else:
+        raise TypeError(f"image must be a PIL.Image.Image or str; got {type(image)!r}")
+
+    buf = io.BytesIO()
+    if pil_image.has_transparency_data:
+        pil_image.save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    if pil_image.mode == "P":
+        pil_image = pil_image.convert("RGB")
+    pil_image.save(buf, format="JPEG")
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def resize_image(image: Image.Image, max_size: int) -> Image.Image:

@@ -1,15 +1,25 @@
 """Simple role:content format renderer."""
 
+import logging
+
 import tinker
 
 from tinker_cookbook.renderers.base import (
     Message,
+    ParseTermination,
     RenderContext,
     RenderedMessage,
     Renderer,
     ToolSpec,
     ensure_text,
 )
+
+logger = logging.getLogger(__name__)
+
+
+# Named once so `render_message` and `parse_response` stay inverses of each other.
+_CONTENT_PREFIX = " "
+_CONTENT_SUFFIX = "\n\n"
 
 
 class RoleColonRenderer(Renderer):
@@ -31,8 +41,20 @@ class RoleColonRenderer(Renderer):
         return True
 
     def render_message(self, message: Message, ctx: RenderContext) -> RenderedMessage:
+        """Render a chat message into the ``Role: content`` format.
+
+        Each message is formatted as ``{Role}: {content}\\n\\n`` with a stop_overlap
+        of ``User:`` for assistant messages to support the ``\\n\\nUser:`` stop sequence.
+
+        Args:
+            message (Message): The chat message to render.
+            ctx (RenderContext): Positional context for the message in the conversation.
+
+        Returns:
+            RenderedMessage: Header, output, and stop_overlap token chunks.
+        """
         header_str = message["role"].capitalize() + ":"
-        output_str = " " + ensure_text(message["content"]) + "\n\n"
+        output_str = _CONTENT_PREFIX + ensure_text(message["content"]) + _CONTENT_SUFFIX
         # stop_overlap completes the stop sequence "\n\nUser:" for assistant messages.
         # For non-assistant messages, we use a placeholder that's never actually concatenated.
         stop_overlap_str = "User:" if message["role"] == "assistant" else "<UNUSED>"
@@ -50,16 +72,31 @@ class RoleColonRenderer(Renderer):
         return RenderedMessage(header=header, output=output, stop_overlap=stop_overlap)
 
     def get_stop_sequences(self) -> list[str]:
+        """Return stop sequences for RoleColon generation.
+
+        Returns:
+            list[str]: Single-element list containing the ``\\n\\nUser:`` string stop sequence.
+        """
         return ["\n\nUser:"]
 
-    def parse_response(self, response: list[int]) -> tuple[Message, bool]:
-        import logging
+    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
+        """Parse sampled token IDs back into an assistant Message.
 
-        logger = logging.getLogger(__name__)
+        Splits the decoded text on the ``\\n\\nUser:`` stop sequence. Handles EOS
+        token stripping and multiple-delimiter edge cases.
 
-        # Strip EOS token from the end if present (base models may terminate with EOS
-        # instead of the expected stop sequence). We still return False for parse success
-        # since the model didn't produce the expected stop sequence.
+        Args:
+            response (list[int]): Raw token IDs from the sampler.
+
+        Returns:
+            tuple[Message, ParseTermination]: ``STOP_SEQUENCE`` when the
+                ``\\n\\nUser:`` delimiter ended the response cleanly; ``EOS``
+                when the model terminated with the EOS token without emitting
+                the delimiter (still a clean end-of-turn signal for base
+                models on single-turn prompts — see issue #685); ``MALFORMED``
+                otherwise (no terminator, ``\\n\\nUser:`` followed by EOS, or
+                multiple ``\\n\\nUser:`` delimiters).
+        """
         terminated_with_eos = False
         eos_token_id = self.tokenizer.eos_token_id
         if eos_token_id is not None and response and response[-1] == eos_token_id:
@@ -68,20 +105,37 @@ class RoleColonRenderer(Renderer):
 
         str_response = str(self.tokenizer.decode(response))
         splitted = str_response.split("\n\nUser:")
+        content = splitted[0].removeprefix(_CONTENT_PREFIX).removesuffix(_CONTENT_SUFFIX)
         if len(splitted) == 1:
+            if terminated_with_eos:
+                return Message(role="assistant", content=content), ParseTermination.EOS
+            # No "\n\nUser:" delimiter and no EOS — the response was likely
+            # truncated mid-sentence (max_tokens hit). Best-effort message,
+            # MALFORMED termination.
             logger.debug(f"Response is not a valid assistant response: {str_response}")
-            return Message(role="assistant", content=str_response.strip()), False
+            return (
+                Message(role="assistant", content=content),
+                ParseTermination.MALFORMED,
+            )
         elif len(splitted) == 2:
-            before, _after = splitted
-            return Message(role="assistant", content=before.strip()), not terminated_with_eos
+            if terminated_with_eos:
+                # Malformed: sampling should have stopped at "\n\nUser:" before emitting EOS.
+                return (
+                    Message(role="assistant", content=content),
+                    ParseTermination.MALFORMED,
+                )
+            return (
+                Message(role="assistant", content=content),
+                ParseTermination.STOP_SEQUENCE,
+            )
         else:
             logger.warning(
                 "RoleColonRenderer.parse_response saw multiple stop delimiters "
-                "(count=%d). Returning parse_success=False. Full response:\n%s",
+                "(count=%d). Returning MALFORMED. Full response:\n%s",
                 len(splitted) - 1,
                 str_response,
             )
-            return Message(role="assistant", content=splitted[0].strip()), False
+            return Message(role="assistant", content=content), ParseTermination.MALFORMED
 
     def parse_truncated_response(
         self, response: list[int], prompt: tinker.ModelInput | None = None
@@ -99,4 +153,13 @@ class RoleColonRenderer(Renderer):
     def create_conversation_prefix_with_tools(
         self, tools: list[ToolSpec], system_prompt: str = ""
     ) -> list[Message]:
+        """Not supported. RoleColon format has no tool calling convention.
+
+        Args:
+            tools (list[ToolSpec]): Tool specifications (unused).
+            system_prompt (str): System prompt text (unused).
+
+        Raises:
+            NotImplementedError: Always raised; RoleColon does not support tool calling.
+        """
         raise NotImplementedError("RoleColonRenderer does not support tool calling")

@@ -30,9 +30,46 @@ import torch
 from PIL import Image
 
 from tinker_cookbook.exceptions import RendererError
-from tinker_cookbook.tokenizer_utils import Tokenizer
+from tinker_cookbook.tokenizer_utils import Tokenizer, encode_without_special_tokens
 
 logger = logging.getLogger(__name__)
+
+
+class ParseTermination(StrEnum):
+    """How a sampled response ended, as observed by ``Renderer.parse_response``.
+
+    Each consumer chooses its own policy from this signal:
+
+    - Eval grading (``EnvFromMessageEnv``): grade anything that terminated cleanly,
+      i.e. ``termination.is_clean`` (``STOP_SEQUENCE`` or ``EOS``).
+    - Strict format rewards (``ProblemEnv`` with ``require_stop_sequence_for_format=True``):
+      only reward ``termination.is_stop_sequence`` (``STOP_SEQUENCE`` exclusively).
+    - Lenient format rewards: ``termination.is_clean``.
+
+    Replacing the previous ``parse_success: bool`` lets each call site express its
+    policy explicitly instead of leaning on a bool whose meaning silently shifted
+    between consumers (see issue #685 / #339).
+    """
+
+    STOP_SEQUENCE = "stop_sequence"
+    """The renderer's expected stop signal (``\\n\\nUser:``, ``<|im_end|>``, ...) fired."""
+
+    EOS = "eos"
+    """Termination via the model's EOS token, accepted as a fallback by some renderers."""
+
+    MALFORMED = "malformed"
+    """Response did not terminate cleanly (truncated, multiple stop signals, ...)."""
+
+    @property
+    def is_clean(self) -> bool:
+        """True for any clean termination — what eval grading should gate on."""
+        return self != ParseTermination.MALFORMED
+
+    @property
+    def is_stop_sequence(self) -> bool:
+        """True only for the renderer's expected stop signal — strict format-reward gate."""
+        return self == ParseTermination.STOP_SEQUENCE
+
 
 # Tool types are based on kosong (https://github.com/MoonshotAI/kosong).
 
@@ -119,12 +156,35 @@ class TextPart(TypedDict):
 
 
 class ImagePart(TypedDict):
-    """
-    A chunk of image content in a message.
+    """A chunk of image content in a message.
+
+    The image can be a URL string, a data URI string, or a PIL Image object.
+
+    Attributes:
+        type: Must be ``"image"``.
+        image: The image data as a URL/data-URI string or a ``PIL.Image.Image``.
     """
 
     type: Literal["image"]
     image: str | Image.Image
+
+
+class AudioPart(TypedDict):
+    """A chunk of input audio in a message.
+
+    ``audio`` accepts encoded bytes, a base64 ``data:`` URI, or a local path.
+    The renderer loads it into memory as base64-encoded audio; remote URLs are unsupported.
+
+    WAV metadata is read from the file header. MP3 and FLAC inputs must also
+    provide ``num_frames`` and ``sample_rate`` because the OpenAI-compatible
+    parser cannot derive that metadata without decoding them.
+    """
+
+    type: Literal["audio"]
+    audio: str | bytes
+    format: NotRequired[Literal["wav", "mp3", "flac"]]
+    num_frames: NotRequired[int]
+    sample_rate: NotRequired[int]
 
 
 class ThinkingPart(TypedDict):
@@ -136,7 +196,7 @@ class ThinkingPart(TypedDict):
 
 # Container for a part of a multimodal message content.
 # Tool calls live exclusively in message["tool_calls"] / message["unparsed_tool_calls"].
-ContentPart = TextPart | ImagePart | ThinkingPart
+ContentPart = TextPart | ImagePart | AudioPart | ThinkingPart
 
 
 # Streaming types to enable incremental parsing of model output for real-time display.
@@ -233,11 +293,12 @@ class Utf8TokenDecoder:
         """Decode tokens to string, buffering incomplete UTF-8 sequences.
 
         Args:
-            tokens: New tokens to decode.
+            tokens (list[int]): New token IDs to decode.
 
         Returns:
-            Decoded string if complete UTF-8 sequences are available,
-            None if all tokens were buffered (incomplete sequence).
+            str | None: Decoded string if complete UTF-8 sequences are
+                available, None if all tokens were buffered (incomplete
+                sequence).
         """
         self._pending_tokens.extend(tokens)
 
@@ -358,7 +419,7 @@ class StreamingParser:
 
     tokenizer: "Tokenizer"
     end_message_token: int
-    parse_final_response: Callable[[list[int]], tuple["Message", bool]]
+    parse_final_response: Callable[[list[int]], tuple["Message", "ParseTermination"]]
 
     _utf8_decoder: Utf8TokenDecoder = field(init=False)
     _accumulated_text: str = field(init=False, default="")
@@ -442,7 +503,7 @@ class StreamingParser:
 
         yield from self._emit_remaining()
 
-        message, _success = self.parse_final_response(self._all_tokens)
+        message, _termination = self.parse_final_response(self._all_tokens)
         yield message
 
     def reset(self) -> None:
@@ -636,12 +697,29 @@ class RenderContext:
     prev_message: Message | None = None
     """The previous message in the conversation, if any."""
 
+    next_message: Message | None = None
+    """The next message in the conversation, if any.
+
+    Used by renderers whose templates look ahead — e.g. Qwen3.5-family tool-response
+    grouping closes the shared user block only after the final consecutive tool
+    message. None for the last message or when a message is rendered standalone.
+    """
+
     last_user_index: int = -1
     """Index of the last user message in the conversation. -1 if no user messages.
 
     This is computed by the base build_generation_prompt/build_supervised_example
     and used by renderers like Qwen3.5 that need to treat assistant messages
     differently based on whether they come before or after the last user message.
+    """
+
+    in_last_assistant_turn: bool = False
+    """Whether this message belongs to the turn the model is being asked to produce.
+
+    Distinct from ``is_last``, which is literally the final message. A turn can span several
+    messages -- an assistant message, a tool response, the assistant's follow-up -- so a
+    renderer that keeps reasoning in the produced turn while stripping it from history has to
+    ask about the turn, not the message. ``_last_assistant_turn_start_index`` says where it starts.
     """
 
 
@@ -675,12 +753,26 @@ class ToolSpec(TypedDict):
 
 
 def ensure_text(content: Content) -> str:
-    """
-    Assert that content is text-only and return it as a string.
+    """Assert that content is text-only and return it as a string.
 
-    Raises ValueError if content contains images or multiple parts.
     Use this to validate that message content is text-only before
     processing it in code paths that don't support multimodal content.
+
+    Args:
+        content (Content): Message content, either a string or a list of
+            ContentPart elements.
+
+    Returns:
+        str: The text content as a plain string.
+
+    Raises:
+        RendererError: If content contains images, multiple parts, or is
+            otherwise not pure text.
+
+    Example::
+
+        msg: Message = {"role": "user", "content": "Hello"}
+        text = ensure_text(msg["content"])  # "Hello"
     """
     if isinstance(content, str):
         return content
@@ -690,14 +782,40 @@ def ensure_text(content: Content) -> str:
 
 
 def ensure_list(content: Content) -> list[ContentPart]:
-    """Normalize content to list form. Wraps string content in a TextPart."""
+    """Normalize content to list form. Wraps string content in a TextPart.
+
+    Args:
+        content (Content): Message content, either a string or a list of
+            ContentPart elements.
+
+    Returns:
+        list[ContentPart]: The content as a list of ContentPart elements.
+            If the input is a string, it is wrapped in a single TextPart.
+    """
     if isinstance(content, str):
         return [TextPart(type="text", text=content)]
     return content
 
 
 def content_to_jsonable(content: Content) -> str | list[dict[str, Any]]:
-    """Convert message content to a JSON-serializable structure."""
+    """Convert message content to a JSON-serializable structure.
+
+    Transforms ContentPart lists into plain dicts suitable for ``json.dumps``.
+    String content is returned as-is. PIL Image objects in ImagePart are
+    dropped (only URL strings are preserved).
+
+    Args:
+        content (Content): Message content, either a string or a list of
+            ContentPart elements.
+
+    Returns:
+        str | list[dict[str, Any]]: The content in a JSON-serializable form.
+            Returns the original string if content is a string, otherwise a
+            list of dicts with ``type`` keys.
+
+    Raises:
+        RendererError: If an unknown content part type is encountered.
+    """
     if isinstance(content, str):
         return content
 
@@ -719,7 +837,18 @@ def content_to_jsonable(content: Content) -> str | list[dict[str, Any]]:
 
 
 def message_to_jsonable(message: Message) -> dict[str, Any]:
-    """Convert a Message TypedDict to a JSON-serializable dict without losing metadata."""
+    """Convert a Message TypedDict to a JSON-serializable dict without losing metadata.
+
+    Preserves all optional fields (tool_calls, unparsed_tool_calls, trainable,
+    tool_call_id, name) when present. ToolCall and UnparsedToolCall objects are
+    serialized via their ``model_dump`` method.
+
+    Args:
+        message (Message): The message to convert.
+
+    Returns:
+        dict[str, Any]: A JSON-serializable dict representation of the message.
+    """
     result: dict[str, Any] = {
         "role": message["role"],
         "content": content_to_jsonable(message["content"]),
@@ -739,8 +868,28 @@ def message_to_jsonable(message: Message) -> dict[str, Any]:
     return result
 
 
+def has_thinking(content: Content) -> bool:
+    """Whether content carries reasoning, in either shape it can arrive in.
+
+    Structured content carries a ThinkingPart; a string carries an opening ``<think>``,
+    closed or not. Renderers ask this to decide whether to write the empty block their
+    template puts on a turn that did not reason.
+    """
+    if isinstance(content, list):
+        return any(p["type"] == "thinking" for p in content)
+    return "<think>" in content
+
+
 def remove_thinking(parts: list[ContentPart]) -> list[ContentPart]:
-    """Filter out ThinkingPart elements from a content part list."""
+    """Filter out ThinkingPart elements from a content part list.
+
+    Args:
+        parts (list[ContentPart]): List of content parts that may include
+            ThinkingPart elements.
+
+    Returns:
+        list[ContentPart]: A new list with all ThinkingPart elements removed.
+    """
     return [p for p in parts if p["type"] != "thinking"]
 
 
@@ -749,6 +898,18 @@ def get_text_content(message: Message) -> str:
 
     Use this after parse_response when you only need the text output,
     ignoring any thinking/reasoning content.
+
+    Args:
+        message (Message): The message to extract text from.
+
+    Returns:
+        str: Concatenated text from all TextPart elements. If the message
+            content is a plain string, it is returned as-is.
+
+    Example::
+
+        msg = renderer.parse_response(tokens)[0]
+        answer = get_text_content(msg)  # text only, no <think> blocks
     """
     content = message["content"]
     if isinstance(content, str):
@@ -772,11 +933,14 @@ def format_content_as_string(content: Content, separator: str = "\n") -> str:
     to tokens.
 
     Args:
-        content: Message content (string or list of ContentPart).
-        separator: String to join parts with. Default is newline.
+        content (Content): Message content (string or list of ContentPart).
+        separator (str): String to join parts with. Default is newline.
 
     Returns:
-        Formatted string representation of all content parts.
+        str: Formatted string representation of all content parts.
+
+    Raises:
+        RendererError: If an unknown content part type is encountered.
     """
     if isinstance(content, str):
         return content
@@ -845,12 +1009,15 @@ def parse_content_blocks(
     (parse then render) is identity for the content parts.
 
     Args:
-        content: String potentially containing <think> and/or <tool_call> blocks.
+        content (str): String potentially containing ``<think>`` and/or
+            ``<tool_call>`` blocks.
 
     Returns:
-        Tuple of (content_parts, tool_calls), or None if no special tags are found.
-        content_parts contains only ThinkingPart/TextPart.
-        tool_calls contains ToolCall and UnparsedToolCall in order.
+        tuple[list[ContentPart], list[ToolCall | UnparsedToolCall]] | None:
+            A ``(content_parts, tool_calls)`` tuple, or None if no special
+            tags are found. ``content_parts`` contains only ThinkingPart and
+            TextPart. ``tool_calls`` contains ToolCall and UnparsedToolCall
+            in order.
 
     Example:
         >>> parse_content_blocks("<think>step 1</think>answer<tool_call>{...}</tool_call>more")
@@ -908,10 +1075,12 @@ def parse_think_blocks(content: str) -> list[ContentPart] | None:
     Whitespace is preserved exactly - roundtrip (parse then render) is identity.
 
     Args:
-        content: String potentially containing <think>...</think> blocks.
+        content (str): String potentially containing ``<think>...</think>``
+            blocks.
 
     Returns:
-        List of ThinkingPart and TextPart in order. None if no <think> tags found.
+        list[ContentPart] | None: List of ThinkingPart and TextPart in order,
+            or None if no ``<think>`` tags are found.
     """
     if "<think>" not in content:
         return None
@@ -936,6 +1105,121 @@ def parse_think_blocks(content: str) -> list[ContentPart] | None:
         parts.append(TextPart(type="text", text=remaining))
 
     return parts
+
+
+class ParseFailureKind(StrEnum):
+    """What kind of parse failure a sampled response exhibits.
+
+    The renderer layer produces two orthogonal failure signals:
+
+    - :class:`ParseTermination` (``MALFORMED``) reports *structural* failures:
+      the response framing itself is broken (no stop signal, truncated stream,
+      duplicated stop tokens).  The conversation state can no longer be
+      re-rendered faithfully, so callers should treat the episode as
+      unrecoverable.
+    - ``message["unparsed_tool_calls"]`` reports *content* failures: the
+      framing terminated cleanly but a tool block inside it could not be
+      parsed (invalid JSON, missing fields, an unterminated tool block).
+      The conversation remains coherent, so callers may retry (e.g. inject a
+      corrective message and sample again).
+
+    :func:`classify_parse_failure` folds both signals into this enum.
+    """
+
+    STRUCTURAL = "structural"
+    """Broken framing: the response did not terminate cleanly.  Not
+    recoverable within the episode — the stream state is corrupted."""
+
+    CONTENT = "content"
+    """Clean framing with unparsable content (tool-call JSON errors,
+    unterminated tool blocks).  Recoverable: the conversation is still
+    coherent and the model can be asked to try again."""
+
+
+PARSE_FAILURE_DETAIL_MAX_CHARS = 16384
+"""Cap on the human-readable detail string returned by
+:func:`classify_parse_failure` (raw model output can be arbitrarily long)."""
+
+UNTERMINATED_TOOL_BLOCK_ERROR = "unterminated tool block"
+"""Error-string prefix used by :func:`detect_unterminated_tool_block` (and the
+per-renderer detection built on it), so callers can recognize this failure
+mode among ``unparsed_tool_calls`` entries."""
+
+
+def classify_parse_failure(
+    message: Message, termination: ParseTermination
+) -> tuple[ParseFailureKind, str] | None:
+    """Classify the parse failure (if any) in a ``parse_response`` result.
+
+    This is the typed accessor over the two failure channels that
+    ``Renderer.parse_response`` already produces: the
+    :class:`ParseTermination` (structural signal) and
+    ``message["unparsed_tool_calls"]`` (content signal).
+
+    Args:
+        message (Message): The message returned by ``parse_response``.
+        termination (ParseTermination): The termination returned alongside it.
+
+    Returns:
+        tuple[ParseFailureKind, str] | None: ``None`` when the response parsed
+            cleanly with no tool-call errors.  Otherwise a ``(kind, detail)``
+            pair where ``detail`` is a human-readable description (truncated
+            to :data:`PARSE_FAILURE_DETAIL_MAX_CHARS`).  A structural failure
+            wins over any content failures in the same response (broken
+            framing makes the content signal unreliable anyway).  Note that a
+            message mixing successfully parsed and unparsed tool calls still
+            classifies as a CONTENT failure — whether to act on it (versus
+            proceeding with the valid calls) is the caller's policy.
+    """
+    if not termination.is_clean:
+        return (
+            ParseFailureKind.STRUCTURAL,
+            "response did not terminate cleanly "
+            f"(termination={termination.value}): expected the renderer's stop signal "
+            "or EOS, so the message framing is broken",
+        )
+    unparsed = message.get("unparsed_tool_calls") or []
+    if unparsed:
+        detail = "\n".join(tc.error for tc in unparsed)
+        return (ParseFailureKind.CONTENT, detail[:PARSE_FAILURE_DETAIL_MAX_CHARS])
+    return None
+
+
+def detect_unterminated_tool_block(
+    content: str, open_marker: str, close_marker: str
+) -> UnparsedToolCall | None:
+    """Detect a tool block that was opened but never closed.
+
+    A response can terminate cleanly (stop token present) while a tool block
+    inside it is left unterminated — e.g. the open marker appears but the
+    close marker never follows.  Renderer regexes only match complete blocks,
+    so without explicit detection such a response silently degrades to plain
+    text and the tool-call intent is lost.  Renderers with a tool-block syntax
+    call this after their normal tool parsing and append the result to
+    ``message["unparsed_tool_calls"]``, turning the silent degradation into a
+    recoverable :attr:`ParseFailureKind.CONTENT` failure.
+
+    Args:
+        content (str): The decoded response content (before any stripping).
+        open_marker (str): The tool-block opening marker.
+        close_marker (str): The corresponding closing marker.  Must not
+            contain ``open_marker`` as a substring (and vice versa).
+
+    Returns:
+        UnparsedToolCall | None: An entry describing the dangling block (its
+            ``raw_text`` is the content from the last unmatched open marker),
+            or ``None`` when every open marker is balanced by a close marker.
+    """
+    opens = content.count(open_marker)
+    if opens == 0 or opens <= content.count(close_marker):
+        return None
+    return UnparsedToolCall(
+        raw_text=content[content.rfind(open_marker) :][:PARSE_FAILURE_DETAIL_MAX_CHARS],
+        error=(
+            f"{UNTERMINATED_TOOL_BLOCK_ERROR}: '{open_marker}' opened without a "
+            f"matching '{close_marker}'"
+        ),
+    )
 
 
 def _tool_call_payload(tool_call: ToolCall) -> dict[str, object]:
@@ -993,6 +1277,19 @@ class RenderedMessage:
 
 
 class TrainOnWhat(StrEnum):
+    """Enum controlling which parts of the sequence to compute loss on.
+
+    Members:
+        LAST_ASSISTANT_MESSAGE: Train only on the final assistant message.
+        LAST_ASSISTANT_TURN: Train on the last assistant turn (including any
+            tool calls and tool responses leading to the final assistant reply).
+        ALL_ASSISTANT_MESSAGES: Train on every assistant message in the conversation.
+        ALL_MESSAGES: Train on all messages regardless of role.
+        ALL_TOKENS: Train on every token in the sequence (including special tokens).
+        ALL_USER_AND_SYSTEM_MESSAGES: Train on user and system messages only.
+        CUSTOMIZED: Use per-message ``train`` flags from the dataset.
+    """
+
     LAST_ASSISTANT_MESSAGE = "last_assistant_message"
     LAST_ASSISTANT_TURN = "last_assistant_turn"
     ALL_ASSISTANT_MESSAGES = "all_assistant_messages"
@@ -1046,6 +1343,21 @@ class Renderer(ABC):
 
     tokenizer: Tokenizer
 
+    disables_thinking: bool = False
+    """Whether this renderer's generation prompt closes the think block.
+
+    A closed block tells the model not to reason::
+
+        qwen3                   ...assistant\\n<think>\\n                 open, so False
+        qwen3_disable_thinking  ...assistant\\n<think>\\n\\n</think>\\n\\n  closed, so True
+
+    Set it on any renderer that does that. Forgetting is caught by
+    ``test_a_turn_that_reasoned_is_never_trained_after_a_prompt_it_cannot_follow``.
+
+    DeepSeek's non-thinking renderer does not set it and does not need to: it strips reasoning
+    out of the content, so its render already matches its prompt.
+    """
+
     # Pickle metadata — set by get_renderer() via _stamp_pickle_metadata().
     # Class-level defaults ensure these exist even when subclasses bypass super().__init__().
     _renderer_name: str | None = None
@@ -1090,7 +1402,7 @@ class Renderer(ABC):
         strip_thinking_from_history=True) do NOT have this property because the
         observation at timestep 2 is not a prefix of timestep 1's full sequence.
 
-        See docs/rl/sequence-extension.mdx for details.
+        See the Tinker documentation on sequence extension for details.
         """
         return False
 
@@ -1100,7 +1412,7 @@ class Renderer(ABC):
 
     @abstractmethod
     def get_stop_sequences(self) -> list[str] | list[int]:
-        """Return the stop sequences used when sampling from this renderer."""
+        """Return stop token IDs or strings that signal end-of-generation for the model."""
         ...
 
     @abstractmethod
@@ -1112,28 +1424,29 @@ class Renderer(ABC):
         for detailed semantics of each component.
 
         Args:
-            message: The message to render.
-            ctx: Context about the message's position in the conversation, including:
-                - idx: The index of this message (0-based)
-                - is_last: Whether this is the last message
-                - prev_message: The previous message, if any
+            message (Message): The message to render.
+            ctx (RenderContext): Context about the message's position in the
+                conversation, including index, is_last flag, and prev_message.
 
         Returns:
-            RenderedMessage with header, output, and optionally stop_overlap.
+            RenderedMessage: Container with header, output, and optionally
+                stop_overlap components for loss masking.
         """
         ...
 
     @abstractmethod
-    def parse_response(self, response: list[int]) -> tuple[Message, bool]:
+    def parse_response(self, response: list[int]) -> tuple[Message, ParseTermination]:
         """
         Parse sampled tokens back into a Message.
 
         Args:
-            response: Token IDs returned from sampling.
+            response (list[int]): Token IDs returned from sampling.
 
         Returns:
-            A tuple of (message, success). If success is False, the response could not
-            be parsed (e.g., missing stop token), but a best-effort message is still returned.
+            tuple[Message, ParseTermination]: A ``(message, termination)`` tuple.
+                ``termination`` is an explicit signal — see :class:`ParseTermination`.
+                A best-effort ``Message`` is always returned, even on
+                ``MALFORMED``, so callers can still log / display partial output.
         """
         ...
 
@@ -1193,10 +1506,10 @@ class Renderer(ABC):
             sampled = _longest_matching_suffix_prefix(text, stop)
             stop_tokens = self.tokenizer.encode(stop[sampled:], add_special_tokens=False)
         try:
-            message, parse_success = self.parse_response([*response, *stop_tokens])
+            message, termination = self.parse_response([*response, *stop_tokens])
         except RendererError:
             return None
-        return message if parse_success else None
+        return message if termination.is_clean else None
 
     def _parse_truncated_answer(
         self, response: list[int], prompt: tinker.ModelInput | None
@@ -1260,7 +1573,9 @@ class Renderer(ABC):
             f"{type(self).__name__} must define _end_message_token to support streaming"
         )
 
-    def _parse_response_for_streaming(self, response: list[int]) -> tuple[Message, bool]:
+    def _parse_response_for_streaming(
+        self, response: list[int]
+    ) -> tuple[Message, ParseTermination]:
         """Parse response for streaming, always applying full content parsing.
 
         Unlike parse_response which may short-circuit on missing stop token,
@@ -1284,7 +1599,7 @@ class Renderer(ABC):
         NotImplementedError.
 
         Args:
-            response: Token IDs from the model.
+            response (list[int]): Token IDs from the model.
 
         Yields:
             StreamingMessageHeader: Once at the start of the message.
@@ -1325,10 +1640,10 @@ class Renderer(ABC):
         reasoning_content for thinking models.
 
         Args:
-            message: The Message to convert.
+            message (Message): The Message to convert.
 
         Returns:
-            A dict in OpenAI API message format.
+            dict: A dict in OpenAI API message format.
         """
         result: dict = {"role": message["role"]}
 
@@ -1388,11 +1703,11 @@ class Renderer(ABC):
         start of your message list before user/assistant messages.
 
         Args:
-            tools: List of tool specifications.
-            system_prompt: The system prompt content.
+            tools (list[ToolSpec]): List of tool specifications.
+            system_prompt (str): The system prompt content.
 
         Returns:
-            List of messages to prepend to the conversation.
+            list[Message]: List of messages to prepend to the conversation.
 
         Raises:
             NotImplementedError: If the renderer doesn't support tool calling.
@@ -1426,13 +1741,18 @@ class Renderer(ABC):
     def build_generation_prompt(
         self, messages: list[Message], role: Role = "assistant", prefill: str | None = None
     ) -> tinker.ModelInput:
-        """
-        Generates tokens for sampling from the model.
+        """Convert a message list to a token prompt for sampling.
 
         Args:
-            messages: a list of messages to render.
-            role: the role of the partial message to be completed.
-            prefill: an optional string to prefill in the model's generation.
+            messages (list[Message]): A list of messages to render.
+            role (Role): The role of the partial message to be completed.
+                Defaults to ``"assistant"``.
+            prefill (str | None): An optional string to prefill in the
+                model's generation. Useful for constraining the start of
+                the model's output.
+
+        Returns:
+            tinker.ModelInput: A ModelInput containing the tokenized prompt.
         """
 
         chunks: list[tinker.types.ModelInputChunk] = []
@@ -1444,19 +1764,27 @@ class Renderer(ABC):
             default=-1,
         )
 
+        turn_start = self._last_assistant_turn_start_index(messages)
+
         for idx, message in enumerate(messages):
             ctx = RenderContext(
                 idx=idx,
                 is_last=(idx == len(messages) - 1),
                 prev_message=messages[idx - 1] if idx > 0 else None,
+                next_message=messages[idx + 1] if idx + 1 < len(messages) else None,
                 last_user_index=last_user_idx,
+                in_last_assistant_turn=idx >= turn_start,
             )
             rendered_message = self.render_message(message, ctx)
             header_chunk = rendered_message.header
             output_chunks = rendered_message.output
-            if header_chunk:
+            # Skip empty EncodedTextChunks (header or output): the sampler rejects them with
+            # a 400 "Chunk N has empty tokens list". An empty header happens e.g. for the
+            # second of several consecutive tool messages, which share one turn header.
+            if header_chunk and (
+                not isinstance(header_chunk, tinker.EncodedTextChunk) or header_chunk.tokens
+            ):
                 chunks.append(header_chunk)
-            # Filter out empty EncodedTextChunks, which cause 400 errors in model requests
             chunks.extend(
                 [x for x in output_chunks if not isinstance(x, tinker.EncodedTextChunk) or x.tokens]
             )
@@ -1466,6 +1794,7 @@ class Renderer(ABC):
             is_last=True,
             prev_message=messages[-1] if messages else None,
             last_user_index=last_user_idx,
+            in_last_assistant_turn=True,
         )
         suffix_tokens = self._get_generation_suffix(role, suffix_ctx)
         if suffix_tokens:
@@ -1474,7 +1803,7 @@ class Renderer(ABC):
         if prefill:
             chunks.append(
                 tinker.types.EncodedTextChunk(
-                    tokens=self.tokenizer.encode(prefill, add_special_tokens=False)
+                    tokens=encode_without_special_tokens(self.tokenizer, prefill)
                 )
             )
         return tinker.ModelInput(chunks=chunks)
@@ -1484,22 +1813,48 @@ class Renderer(ABC):
         messages: list[Message],
         train_on_what: TrainOnWhat = TrainOnWhat.LAST_ASSISTANT_TURN,
     ) -> list[tuple[tinker.ModelInput, torch.Tensor]]:
-        """
-        Build tokens and per-token weights for supervised fine-tuning.
-        This function returns a list of examples in the form of tuples, where each tuple contains a model input and a tensor of weights.
-        This is needed because some renderers do not satisfy the extension property, so we need to return a list of examples instead of a single example.
+        """Build tokens and per-token weights for supervised fine-tuning.
 
-        This default implementation concatenates rendered messages in order, which assumes the renderer satisfies the extension property.
-        Override this method if your renderer does not satisfy the extension property.
+        Returns a list of (model_input, weights) tuples. Multiple examples are
+        needed when the renderer does not satisfy the extension property: it writes an
+        assistant message one way as history and another as the turn being produced, so a
+        single sequence cannot show every turn the context it was sampled from. One example
+        per trained message can, each ending at the message it trains.
+
+        Args:
+            messages (list[Message]): The conversation to render.
+            train_on_what (TrainOnWhat): Which parts of the sequence to
+                compute loss on.
+
+        Returns:
+            list[tuple[tinker.ModelInput, torch.Tensor]]: A list of
+                ``(ModelInput, weight_tensor)`` tuples for training.
         """
 
         if self.has_extension_property:
             return [self.build_supervised_example(messages, train_on_what=train_on_what)]
-        else:
-            # TODO: Add a default implementation that calls `build_supervised_example` for each message and merges examples with shared prefixes.
-            raise NotImplementedError(
-                "build_supervised_examples has not been implemented for this renderer."
+
+        match train_on_what:
+            case TrainOnWhat.LAST_ASSISTANT_MESSAGE:
+                candidates = range(len(messages) - 1, len(messages))
+            case TrainOnWhat.LAST_ASSISTANT_TURN:
+                candidates = range(self._last_assistant_turn_start_index(messages), len(messages))
+            case TrainOnWhat.ALL_ASSISTANT_MESSAGES:
+                candidates = range(len(messages))
+            case _:
+                raise NotImplementedError(
+                    f"build_supervised_examples cannot split {train_on_what} for a renderer "
+                    "without the extension property: it weights messages that are not turns "
+                    "the model produces, so there is no prompt to end each example at."
+                )
+
+        return [
+            self.build_supervised_example(
+                messages[: idx + 1], train_on_what=TrainOnWhat.LAST_ASSISTANT_MESSAGE
             )
+            for idx in candidates
+            if messages[idx]["role"] == "assistant"
+        ]
 
     def build_supervised_example(
         self,
@@ -1520,8 +1875,8 @@ class Renderer(ABC):
         distribution it sees at inference time.
 
         Args:
-            messages: A list of messages to render.
-            train_on_what: Controls which tokens receive non-zero training weight:
+            messages (list[Message]): A list of messages to render.
+            train_on_what (TrainOnWhat): Controls which tokens receive non-zero training weight:
                 - LAST_ASSISTANT_MESSAGE: Only the last assistant message
                 - LAST_ASSISTANT_TURN: The last assistant message after the last user message
                 - ALL_ASSISTANT_MESSAGES: All assistant messages
@@ -1531,8 +1886,9 @@ class Renderer(ABC):
                 - CUSTOMIZED: Use the 'trainable' field on each message
 
         Returns:
-            A tuple of (model_input, weights) where weights is a 1D tensor with the
-            same length as the total number of tokens.
+            tuple[tinker.ModelInput, torch.Tensor]: A ``(model_input, weights)``
+                tuple where weights is a 1-D float tensor with the same length
+                as the total number of tokens.
         """
         # Warn if training on multiple assistant messages with a renderer that doesn't
         # satisfy the extension property. In that case, each assistant message sees a
@@ -1548,7 +1904,7 @@ class Renderer(ABC):
                 "token prefix than what build_generation_prompt would produce at that turn. "
                 "You should instead create separate conversations for each assistant message "
                 "and call build_supervised_example with train_on_what=LAST_ASSISTANT_MESSAGE "
-                "for each one. See docs/rl/sequence-extension.mdx for details."
+                "for each one. See the Tinker documentation on sequence extension for details."
             )
 
         model_input_chunks_weights: list[tuple[tinker.types.ModelInputChunk, float]] = []
@@ -1562,6 +1918,8 @@ class Renderer(ABC):
             default=-1,
         )
 
+        turn_start = self._last_assistant_turn_start_index(messages[:-1])
+
         for idx, message in enumerate(messages):
             if train_on_what == TrainOnWhat.CUSTOMIZED:
                 assert "trainable" in message, (
@@ -1573,16 +1931,16 @@ class Renderer(ABC):
                 )
 
             is_last_message = idx == len(messages) - 1
-            is_assistant = message["role"] == "assistant"
-            is_user_or_system = message["role"] in ["user", "system"]
-            is_after_last_user = last_user_idx == -1 or idx > last_user_idx
+            in_last_assistant_turn = idx >= turn_start
 
             # only apply weight to header if train_on_what is ALL_TOKENS
             ctx = RenderContext(
                 idx=idx,
                 is_last=is_last_message,
                 prev_message=messages[idx - 1] if idx > 0 else None,
+                next_message=messages[idx + 1] if idx + 1 < len(messages) else None,
                 last_user_index=last_user_idx,
+                in_last_assistant_turn=in_last_assistant_turn,
             )
             rendered_message = self.render_message(message, ctx)
             header_part = rendered_message.header
@@ -1593,23 +1951,7 @@ class Renderer(ABC):
             if header_part:
                 model_input_chunks_weights += [(header_part, header_weight)]
 
-            match train_on_what:
-                case TrainOnWhat.LAST_ASSISTANT_MESSAGE:
-                    output_has_weight = is_last_message and is_assistant
-                case TrainOnWhat.LAST_ASSISTANT_TURN:
-                    output_has_weight = is_assistant and is_after_last_user
-                case TrainOnWhat.ALL_ASSISTANT_MESSAGES:
-                    output_has_weight = is_assistant
-                case TrainOnWhat.ALL_MESSAGES:
-                    output_has_weight = True
-                case TrainOnWhat.ALL_TOKENS:
-                    output_has_weight = True
-                case TrainOnWhat.ALL_USER_AND_SYSTEM_MESSAGES:
-                    output_has_weight = is_user_or_system
-                case TrainOnWhat.CUSTOMIZED:
-                    output_has_weight = message.get("trainable", False)
-                case _:
-                    raise RendererError(f"Unknown train_on_what: {train_on_what}")
+            output_has_weight = self._output_is_trained(message, ctx, train_on_what)
 
             model_input_chunks_weights += [
                 (output_part, int(output_has_weight)) for output_part in output_parts if output_part
@@ -1624,13 +1966,146 @@ class Renderer(ABC):
         weights_tensor = torch.tensor(weights_data)
 
         model_input_chunks = [chunk for chunk, _ in model_input_chunks_weights]
-        return tinker.ModelInput(chunks=model_input_chunks), weights_tensor
+        model_input = tinker.ModelInput(chunks=model_input_chunks)
+        return model_input, self._train_after_the_generation_prompt(
+            messages, train_on_what, model_input, weights_tensor
+        )
+
+    def _train_after_the_generation_prompt(
+        self,
+        messages: list[Message],
+        train_on_what: TrainOnWhat,
+        model_input: tinker.ModelInput,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Withhold loss from everything build_generation_prompt would have supplied.
+
+        A renderer whose generation prompt ends in a prefill -- an open ``<think>`` -- leaves
+        that prefill on whichever side its header logic puts it, so the model is trained to
+        produce a token it is always given. Only the weights move; the tokens are untouched.
+
+        If the render does not start with the prompt, the example is broken: it would train the
+        model on a sequence the model is never given. Two things cause that.
+
+        1. A ``disables_thinking`` renderer was given a turn that reasoned. It was told not to
+           reason, so the empty block the prompt ends on is missing from the render::
+
+               prompt  ...assistant\\n<think>\\n\\n</think>\\n\\n
+               render  ...assistant\\n<think>\\n2+2 is 4\\n</think>\\n\\n4<|im_end|>
+
+           The caller can fix this, by using the thinking renderer or dropping the reasoning,
+           so raise and let them choose.
+
+        2. Any other renderer: its own template disagrees with itself. nemotron3 does this
+           (#860) -- its prompt ends ``<think>\\n`` but it writes ``<think></think>`` for a turn
+           with no reasoning. Nobody calling us can fix someone else's chat template, and
+           raising would reject training a thinking renderer on ordinary data with no
+           reasoning, so return the weights unchanged as before.
+        """
+        boundary = self._first_trained_message_index(messages, train_on_what)
+        if boundary is None:
+            return weights
+        if not all(isinstance(c, tinker.types.EncodedTextChunk) for c in model_input.chunks):
+            return weights
+
+        prompt = self.build_generation_prompt(messages[:boundary]).to_ints()
+        if model_input.to_ints()[: len(prompt)] != prompt:
+            if self.disables_thinking:
+                raise RendererError(
+                    f"{type(self).__name__} has thinking turned off: its generation prompt "
+                    "closes the think block, which tells the model not to reason. This turn "
+                    "contains reasoning, so training on it would teach the model to reason "
+                    "anyway, after being told not to. Either use the thinking version of this "
+                    "renderer, or remove the reasoning from this turn."
+                )
+            return weights
+
+        return torch.cat([torch.zeros(len(prompt)), weights[len(prompt) :]])
+
+    def _output_is_trained(
+        self, message: Message, ctx: RenderContext, train_on_what: TrainOnWhat
+    ) -> bool:
+        """Whether this message's output carries loss.
+
+        The rule a renderer is most likely to need to change: `KimiK2Renderer` wanted a
+        different `LAST_ASSISTANT_TURN` and, with this inline in the assembly loop, had to
+        copy the whole loop to get it. Override this instead.
+        """
+        is_assistant = message["role"] == "assistant"
+        match train_on_what:
+            case TrainOnWhat.LAST_ASSISTANT_MESSAGE:
+                return ctx.is_last and is_assistant
+            case TrainOnWhat.LAST_ASSISTANT_TURN:
+                return is_assistant and ctx.in_last_assistant_turn
+            case TrainOnWhat.ALL_ASSISTANT_MESSAGES:
+                return is_assistant
+            case TrainOnWhat.ALL_MESSAGES | TrainOnWhat.ALL_TOKENS:
+                return True
+            case TrainOnWhat.ALL_USER_AND_SYSTEM_MESSAGES:
+                return message["role"] in ("user", "system")
+            case TrainOnWhat.CUSTOMIZED:
+                return message.get("trainable", False)
+            case _:
+                raise RendererError(f"Unknown train_on_what: {train_on_what}")
+
+    def _last_assistant_turn_start_index(self, messages: list[Message]) -> int:
+        """Index of the first message in the turn the model is being asked to produce.
+
+        Everything from here on is the produced turn; everything before it is history. The
+        default is the message after the last user one. Renderers whose template draws the
+        line elsewhere override this rather than reinterpreting ``ctx.is_last``.
+        """
+        return max((idx for idx, m in enumerate(messages) if m["role"] == "user"), default=-1) + 1
+
+    def _first_trained_message_index(
+        self, messages: list[Message], train_on_what: TrainOnWhat
+    ) -> int | None:
+        """Index of the message the generation prompt stops before, or None if there isn't one.
+
+        Only the modes that mean "train the turn sampling would produce" have such a point; the
+        others weight messages the generation prompt would have rendered as history.
+
+        Deliberately not ``_last_assistant_turn_start_index``: that says where reasoning starts being
+        preserved, which a renderer may put earlier than the prompt ends. This says where the
+        prompt ends, and it is always the message after the last user one.
+        """
+        match train_on_what:
+            case TrainOnWhat.LAST_ASSISTANT_MESSAGE:
+                boundary = len(messages) - 1
+            case TrainOnWhat.LAST_ASSISTANT_TURN:
+                boundary = (
+                    max((idx for idx, m in enumerate(messages) if m["role"] == "user"), default=-1)
+                    + 1
+                )
+            case _:
+                return None
+        if not 0 <= boundary < len(messages):
+            return None
+        return boundary if messages[boundary]["role"] == "assistant" else None
 
 
 def tokens_weights_from_strings_weights(
     strings_weights: list[tuple[str, float]],
     tokenizer: Tokenizer,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tokenize string segments and build matching per-token weight tensors.
+
+    Each (string, weight) pair is tokenized independently. The first string
+    is tokenized with ``add_special_tokens=True``; subsequent strings use
+    ``add_special_tokens=False``. Each token inherits the weight of its
+    source string.
+
+    Args:
+        strings_weights (list[tuple[str, float]]): List of (text, weight)
+            pairs. The weight is applied uniformly to all tokens from that
+            text segment.
+        tokenizer (Tokenizer): The tokenizer to encode strings with.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: A ``(tokens, weights)`` tuple where
+            ``tokens`` is a 1-D int64 tensor of token IDs and ``weights`` is a
+            1-D float tensor of the same length.
+    """
     strings, weights = zip(*strings_weights, strict=True)
     token_chunks = [tokenizer.encode(s, add_special_tokens=i == 0) for i, s in enumerate(strings)]
     weights = torch.cat(
@@ -1643,21 +2118,37 @@ def tokens_weights_from_strings_weights(
 
 def parse_response_for_stop_token(
     response: list[int], tokenizer: Tokenizer, stop_token: int
-) -> tuple[Message, bool]:
-    """Parse response for a single stop token.
+) -> tuple[Message, ParseTermination]:
+    """Parse a sampled token sequence by splitting on a stop token.
 
-    We expect a properly rendered response to have exactly one stop token; but it may have zero if e.g. the model
-    ran out of tokens when sampling, which will incur a format error. If there are > 1, there is likely a bug in the
-    sampler and we should error.
+    Expects the response to contain exactly zero or one occurrence of the
+    stop token. Zero means the model ran out of tokens (returns
+    ``MALFORMED``). More than one indicates a sampler bug and raises
+    an error.
+
+    Args:
+        response (list[int]): Token IDs returned from sampling.
+        tokenizer (Tokenizer): The tokenizer used to decode token IDs.
+        stop_token (int): The token ID that signals end-of-generation.
+
+    Returns:
+        tuple[Message, ParseTermination]: ``STOP_SEQUENCE`` if exactly one stop
+            token was found, ``MALFORMED`` if the stop token was missing
+            (truncated response). Chat-template renderers using this helper
+            don't distinguish EOS from their stop signal — for them the
+            chat-end token is both.
+
+    Raises:
+        RendererError: If more than one stop token is found in the response.
     """
     emt_count = response.count(stop_token)
     if emt_count == 0:
         str_response = str(tokenizer.decode(response))
         logger.debug(f"Response is not a valid assistant response: {str_response}")
-        return Message(role="assistant", content=str_response), False
+        return Message(role="assistant", content=str_response), ParseTermination.MALFORMED
     elif emt_count == 1:
         str_response = str(tokenizer.decode(response[: response.index(stop_token)]))
-        return Message(role="assistant", content=str_response), True
+        return Message(role="assistant", content=str_response), ParseTermination.STOP_SEQUENCE
     else:
         raise RendererError(
             f"When parsing response, expected to split into 1 or 2 pieces using stop tokens, but got {emt_count}. "
@@ -1669,23 +2160,74 @@ def parse_response_for_stop_token(
 
 
 class ImageProcessorProtocol(Protocol):
+    """Protocol for image processors used by vision-language renderers.
+
+    Implementations must provide either ``get_number_of_image_patches`` (used
+    by Qwen3-VL style processors) or ``get_resize_config`` (used by Kimi-K2.5
+    style processors) to compute the number of image tokens an image will
+    produce after preprocessing.
+
+    Attributes:
+        merge_size (int): The merge factor for vision tokens (e.g., 2 for
+            Qwen3-VL, where patches are merged in 2x2 blocks).
+        patch_size (int): The size of each image patch in pixels.
+    """
+
     merge_size: int
     patch_size: int
 
     def get_number_of_image_patches(
         self, height: int, width: int, images_kwargs: dict | None = None
     ) -> int:
+        """Compute the number of raw image patches for the given dimensions.
+
+        Args:
+            height (int): Image height in pixels.
+            width (int): Image width in pixels.
+            images_kwargs (dict | None): Optional processor-specific kwargs.
+
+        Returns:
+            int: Number of raw patches before merging. Divide by
+                ``merge_size ** 2`` to get the final token count.
+        """
         raise NotImplementedError()
 
     def get_resize_config(self, image_data: dict[str, Any]) -> dict[str, Any]:
+        """Compute resize configuration and token count for an image.
+
+        Args:
+            image_data (dict[str, Any]): Dict with ``"type": "image"`` and
+                an ``"image"`` key containing a PIL Image.
+
+        Returns:
+            dict[str, Any]: Configuration dict that must include a
+                ``"num_tokens"`` key with the final image token count.
+        """
         raise NotImplementedError()
 
 
 def image_to_chunk(
     image_or_str: Image.Image | str, image_processor: ImageProcessorProtocol
 ) -> tinker.types.ImageChunk:
-    """
-    Convert a PIL Image to a tinker.types.ImageChunk for QwenVL
+    """Convert a PIL Image or image URL to a tinker ImageChunk for vision-language models.
+
+    Handles loading from URLs/data URIs, converting non-RGB modes (RGBA, LA, P)
+    to RGB, encoding as JPEG, and computing the expected token count via the
+    image processor.
+
+    Args:
+        image_or_str (Image.Image | str): A PIL Image object, a URL string,
+            or a data URI string pointing to an image.
+        image_processor (ImageProcessorProtocol): The image processor used to
+            compute the expected number of image tokens.
+
+    Returns:
+        tinker.types.ImageChunk: An ImageChunk containing the JPEG-encoded
+            image bytes and the expected token count.
+
+    Raises:
+        RendererError: If ``image_or_str`` is not a PIL Image, URL, or data
+            URI, or if the image processor does not support token counting.
     """
 
     # load an image from a data URI or a URL
@@ -1720,6 +2262,14 @@ def image_to_chunk(
     elif hasattr(image_processor, "get_resize_config"):
         config = image_processor.get_resize_config({"type": "image", "image": pil_image})
         num_image_tokens = config["num_tokens"]
+    elif hasattr(image_processor, "_compute_target_patches"):
+        # Nemotron 3.5 Super
+        processor: Any = image_processor
+        pixel_shuffle = processor._downsample_factor**2
+        budget = min((processor.max_model_len - 4) * pixel_shuffle, processor.max_num_patches)
+        budget = max(budget, processor.min_num_patches)
+        w_patches, h_patches = processor._compute_target_patches(pil_image, budget)
+        num_image_tokens = w_patches * h_patches // pixel_shuffle
     else:
         raise RendererError(
             f"Don't know how to get the number of image tokens for image processor: {image_processor}"

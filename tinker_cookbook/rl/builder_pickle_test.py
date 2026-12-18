@@ -29,8 +29,8 @@ class TestProblemGroupBuilderPickle:
         )
         MathEnv = math_env_mod.MathEnv
 
-        tokenizer = get_tokenizer("meta-llama/Llama-3.1-8B-Instruct")
-        renderer = get_renderer("llama3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = get_renderer("qwen3_5", tokenizer)
 
         builder = ProblemGroupBuilder(
             env_thunk=partial(MathEnv, "What is 2+2?", "4", renderer),
@@ -43,7 +43,7 @@ class TestProblemGroupBuilderPickle:
         assert restored.num_envs == 4
         assert restored.dataset_name == "test_math"
         # Verify the renderer inside the partial survived
-        assert restored.env_thunk.args[2]._renderer_name == "llama3"
+        assert restored.env_thunk.args[2]._renderer_name == "qwen3_5"
 
     def test_pickle_with_convo_prefix(self) -> None:
         """ProblemGroupBuilder with convo_prefix in the partial survives pickle."""
@@ -54,8 +54,8 @@ class TestProblemGroupBuilderPickle:
         )
         MathEnv = math_env_mod.MathEnv
 
-        tokenizer = get_tokenizer("meta-llama/Llama-3.1-8B-Instruct")
-        renderer = get_renderer("llama3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = get_renderer("qwen3_5", tokenizer)
         convo_prefix: list[Message] = [{"role": "system", "content": "You are helpful."}]
 
         builder = ProblemGroupBuilder(
@@ -77,8 +77,8 @@ class TestRolloutTask:
         )
         MathEnv = math_env_mod.MathEnv
 
-        tokenizer = get_tokenizer("meta-llama/Llama-3.1-8B-Instruct")
-        renderer = get_renderer("llama3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-9B")
+        renderer = get_renderer("qwen3_5", tokenizer)
 
         builder = ProblemGroupBuilder(
             env_thunk=partial(MathEnv, "What is 2+2?", "4", renderer),
@@ -89,7 +89,7 @@ class TestRolloutTask:
         # to verify the dataclass + builder pickle. Full integration requires a server.
         task = _RolloutTask(
             sampling_client=None,  # type: ignore[arg-type]
-            env_group_builder=builder,
+            rollout_loop=builder,
             max_tokens=256,
             temperature=1.0,
             remove_constant_reward_groups=False,
@@ -100,8 +100,8 @@ class TestRolloutTask:
         assert restored.max_tokens == 256
         assert restored.temperature == 1.0
         assert restored.remove_constant_reward_groups is False
-        assert restored.env_group_builder.num_envs == 2
-        assert restored.env_group_builder.env_thunk.args[2]._renderer_name == "llama3"
+        assert restored.rollout_loop.num_envs == 2
+        assert restored.rollout_loop.env_thunk.args[2]._renderer_name == "qwen3_5"
 
 
 class TestRolloutExecutorContextVar:

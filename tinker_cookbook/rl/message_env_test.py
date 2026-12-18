@@ -14,7 +14,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import tinker
 
-from tinker_cookbook.renderers.base import Message, ToolCall, UnparsedToolCall
+from tinker_cookbook.renderers.base import (
+    Message,
+    ParseTermination,
+    ToolCall,
+    UnparsedToolCall,
+)
+from tinker_cookbook.rl import types
 from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
 from tinker_cookbook.rl.types import ActionExtra
 
@@ -51,10 +57,24 @@ def _make_renderer(
     gen_prompt_tokens: list[int] | None = None,
     stop_sequences: list[str] | None = None,
     parse_message: Message | None = None,
-    parse_success: bool = True,
+    termination: ParseTermination | None = None,
+    parse_success: bool | None = None,
     truncated_message: Message | None = None,
 ) -> MagicMock:
-    """Build a mock Renderer with the methods EnvFromMessageEnv calls."""
+    """Build a mock Renderer with the methods EnvFromMessageEnv calls.
+
+    Pass ``termination`` directly to drive any ParseTermination state
+    (including ``EOS``, which can't be expressed via the bool shortcut).
+    ``parse_success`` is a back-compat shortcut: True -> STOP_SEQUENCE,
+    False -> MALFORMED.
+    """
+    if termination is None:
+        if parse_success is None:
+            parse_success = True
+        termination = (
+            ParseTermination.STOP_SEQUENCE if parse_success else ParseTermination.MALFORMED
+        )
+
     renderer = MagicMock()
 
     prompt = _make_model_input(gen_prompt_tokens or [1, 2, 3])
@@ -63,7 +83,7 @@ def _make_renderer(
     renderer.parse_response = MagicMock(
         return_value=(
             parse_message or {"role": "assistant", "content": "hello"},
-            parse_success,
+            termination,
         )
     )
     renderer.parse_truncated_response = MagicMock(return_value=truncated_message)
@@ -86,8 +106,10 @@ class TestInitialObservation:
         )
         env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env)
 
-        model_input, stop_cond = asyncio.run(env.initial_observation())
+        result = asyncio.run(env.initial_observation())
 
+        assert isinstance(result, tuple)
+        model_input, stop_cond = result
         assert model_input.to_ints() == [10, 20, 30]
         assert stop_cond == ["<eos>"]
         renderer.build_generation_prompt.assert_called_once_with(initial_msgs)
@@ -129,9 +151,58 @@ class TestStepParseFailure:
 
         assert result.reward == -2.0
         assert result.episode_done is True
-        assert result.metrics == {"parse_error": 1.0}
+        assert result.metrics == {"parse_error": 1.0, "stop/parse_error": 1.0}
         assert result.next_observation.length == 0
         # MessageEnv.step should NOT have been called
+        assert len(msg_env.step_calls) == 0
+
+    def test_eos_termination_invokes_grader(self):
+        """Regression test for issue #685.
+
+        When parse_response returns ``ParseTermination.EOS`` (model emitted
+        EOS instead of the renderer's stop sequence — the common base-model
+        single-turn case), ``EnvFromMessageEnv.step`` must NOT short-circuit
+        with ``failed_parse_reward``. It must call ``MessageEnv.step`` so the
+        grader runs. Pre-#685, the renderer reported ``parse_success=False``
+        on this shape and every base-model single-turn benchmark scored 0%.
+        """
+
+        renderer = _make_renderer(
+            parse_message={"role": "assistant", "content": "graded answer"},
+            termination=ParseTermination.EOS,
+        )
+        msg_env = StubMessageEnv(
+            initial_messages=[],
+            step_result=MessageStepResult(reward=1.0, episode_done=True, next_messages=[]),
+        )
+        env = EnvFromMessageEnv(
+            renderer=renderer,
+            message_env=msg_env,
+            failed_parse_reward=-99.0,  # would be the bug's reward if grader skipped
+        )
+
+        result = asyncio.run(env.step([1, 2, 3]))
+
+        # Grader was invoked and its reward propagated — not the failed-parse reward.
+        assert result.reward == 1.0
+        assert "parse_error" not in result.metrics
+        assert len(msg_env.step_calls) == 1
+        assert msg_env.step_calls[0]["content"] == "graded answer"
+
+    def test_malformed_termination_skips_grader(self):
+        """``ParseTermination.MALFORMED`` short-circuits with failed_parse_reward."""
+
+        renderer = _make_renderer(termination=ParseTermination.MALFORMED)
+        msg_env = StubMessageEnv(
+            initial_messages=[],
+            step_result=MessageStepResult(reward=1.0, episode_done=True, next_messages=[]),
+        )
+        env = EnvFromMessageEnv(renderer=renderer, message_env=msg_env, failed_parse_reward=-2.0)
+
+        result = asyncio.run(env.step([1, 2, 3]))
+
+        assert result.reward == -2.0
+        assert result.metrics == {"parse_error": 1.0, "stop/parse_error": 1.0}
         assert len(msg_env.step_calls) == 0
 
     def test_parse_failure_no_terminate(self):
@@ -386,8 +457,10 @@ class TestMaxGenerationTokens:
         assert result.reward == 0.5
         assert "context_overflow" not in result.metrics
 
-    def test_initial_observation_raises_on_overflow(self):
-        """initial_observation raises ValueError when prompt + generation budget exceeds limit."""
+    def test_initial_observation_overflow_returns_graceful_stop(self):
+        """initial_observation returns InitialObservationOverflow (instead of
+        raising) when prompt + generation budget exceeds the limit, so the
+        rollout ends gracefully with the flat context_overflow_reward."""
         renderer = _make_renderer(gen_prompt_tokens=list(range(80)), stop_sequences=["<s>"])
         msg_env = StubMessageEnv(
             initial_messages=[{"role": "user", "content": "hi"}],
@@ -400,8 +473,15 @@ class TestMaxGenerationTokens:
             max_generation_tokens=30,  # 80 + 30 = 110 > 100
         )
 
-        with pytest.raises(ValueError, match="too long for the model's context window"):
-            asyncio.run(env.initial_observation())
+        result = asyncio.run(env.initial_observation())
+
+        assert isinstance(result, types.InitialObservationOverflow)
+        assert result.reward == -0.1  # default context_overflow_reward
+        assert result.metrics["max_tokens_reached"] == 1.0
+        assert result.metrics["stop/max_tokens"] == 1.0
+        assert "too long for the model's context window" in str(
+            result.logs["initial_observation_overflow"]
+        )
 
     def test_initial_observation_ok_when_within_limit(self):
         """initial_observation succeeds when prompt + generation budget fits."""
@@ -417,8 +497,10 @@ class TestMaxGenerationTokens:
             max_generation_tokens=30,  # 50 + 30 = 80 <= 100
         )
 
-        model_input, stop_cond = asyncio.run(env.initial_observation())
+        result = asyncio.run(env.initial_observation())
 
+        assert isinstance(result, tuple)
+        model_input, stop_cond = result
         assert model_input.to_ints() == list(range(50))
         assert stop_cond == ["<s>"]
 
@@ -521,7 +603,7 @@ class TestMaxTokensReached:
         assert result.episode_done is True
         assert result.reward == -0.1  # default context_overflow_reward
         assert result.next_observation.length == 0
-        assert result.metrics == {"max_tokens_reached": 1.0}
+        assert result.metrics == {"max_tokens_reached": 1.0, "stop/max_tokens": 1.0}
         # MessageEnv.step should NOT have been called (we short-circuit)
         assert len(msg_env.step_calls) == 0
         renderer.parse_truncated_response.assert_not_called()
@@ -542,7 +624,7 @@ class TestMaxTokensReached:
         result = asyncio.run(env.step([1], extra={"stop_reason": "length"}))
 
         assert result.reward == -0.5
-        assert result.metrics == {"max_tokens_reached": 1.0}
+        assert result.metrics == {"max_tokens_reached": 1.0, "stop/max_tokens": 1.0}
         assert msg_env.step_calls == []
         renderer.parse_truncated_response.assert_not_called()
 
@@ -603,6 +685,7 @@ class TestGradeTruncatedResponse:
             "correct": 1.0,
             "max_tokens_reached": 1.0,
             "max_tokens_graded": 1.0,
+            "stop/max_tokens": 1.0,
         }
         assert result.logs == {"assistant_content": "partial answer"}
 
@@ -622,7 +705,9 @@ class TestGradeTruncatedResponse:
             renderer=renderer, message_env=msg_env, grade_truncated_response=True
         )
 
-        first_prompt, _ = asyncio.run(env.initial_observation())
+        initial = asyncio.run(env.initial_observation())
+        assert isinstance(initial, tuple)
+        first_prompt, _ = initial
         asyncio.run(env.step([1], extra={"stop_reason": "length"}))
         assert renderer.parse_truncated_response.call_args.kwargs["prompt"] is first_prompt
 
@@ -653,7 +738,7 @@ class TestGradeTruncatedResponse:
         assert result.reward == -0.5
         assert result.episode_done is True
         assert result.next_observation.length == 0
-        assert result.metrics == {"max_tokens_reached": 1.0}
+        assert result.metrics == {"max_tokens_reached": 1.0, "stop/max_tokens": 1.0}
 
     @pytest.mark.parametrize(
         "truncated_message",
@@ -693,7 +778,7 @@ class TestGradeTruncatedResponse:
 
         assert msg_env.step_calls == []
         assert result.reward == -0.5
-        assert result.metrics == {"max_tokens_reached": 1.0}
+        assert result.metrics == {"max_tokens_reached": 1.0, "stop/max_tokens": 1.0}
 
     def test_overflow_reward_when_env_would_continue(self):
         """A non-final turn's step reward is not a grade: the episode ends with the penalty."""
@@ -724,7 +809,11 @@ class TestGradeTruncatedResponse:
         assert result.episode_done is True
         assert result.next_observation.length == 0
         # The env's diagnostics are kept, but the step is not counted as graded
-        assert result.metrics == {"turn_metric": 1.0, "max_tokens_reached": 1.0}
+        assert result.metrics == {
+            "turn_metric": 1.0,
+            "max_tokens_reached": 1.0,
+            "stop/max_tokens": 1.0,
+        }
         assert result.logs == {"assistant_content": "partial answer"}
         # A terminated episode has no next prompt to render
         renderer.build_generation_prompt.assert_not_called()
@@ -771,7 +860,7 @@ class TestGradeTruncatedResponse:
 
         assert result.reward == -2.0
         assert result.episode_done is True
-        assert result.metrics == {"parse_error": 1.0}
+        assert result.metrics == {"parse_error": 1.0, "stop/parse_error": 1.0}
         assert msg_env.step_calls == []
         renderer.parse_truncated_response.assert_not_called()
 

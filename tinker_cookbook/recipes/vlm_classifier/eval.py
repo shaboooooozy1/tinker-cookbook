@@ -15,6 +15,7 @@ from tinker_cookbook.eval.evaluators import EvaluatorBuilder, SamplingClientEval
 from tinker_cookbook.image_processing_utils import get_image_processor, resize_image
 from tinker_cookbook.renderers import ImagePart, Message, TextPart, get_text_content
 from tinker_cookbook.tokenizer_utils import get_tokenizer
+from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import timed
 
 # Set up logger
@@ -125,6 +126,7 @@ class ClassifierEvaluator(SamplingClientEvaluator):
             Message(role="user", content=content_parts),
         ]
 
+        # TODO: refactor this in the future, we should not do build_generation_prompt, prefill etc.
         return self.renderer.build_generation_prompt(
             messages=messages, role="assistant", prefill="The subject in this photo is:"
         )
@@ -140,7 +142,7 @@ class ClassifierEvaluator(SamplingClientEvaluator):
         """
 
         # Generate response
-        r: types.SampleResponse = await sampling_client.sample_async(
+        r: types.SampleResponse = await sampling_client.sample(
             prompt=model_input, num_samples=1, sampling_params=sampling_params
         )
         tokens: list[int] = r.sequences[0].tokens
@@ -457,10 +459,15 @@ def run_eval(eval_config: EvalConfig):
     Launch evaluation on a model checkpoint on an image dataset.
     """
 
-    service_client = tinker.ServiceClient(base_url=eval_config.base_url)
-    sampling_client = service_client.create_sampling_client(model_path=eval_config.model_path)
+    service_client = tinker.ServiceClient(
+        base_url=eval_config.base_url,
+        user_metadata=recipe_user_metadata("eval_vlm_classifier"),
+    )
+    sampling_client = service_client.create_sampling_client(
+        model_path=eval_config.model_path
+    ).result()
 
-    rest_client = service_client.create_rest_client()
+    rest_client = tinker.RestClient(base_url=eval_config.base_url)
     training_run = rest_client.get_training_run_by_tinker_path(eval_config.model_path).result()
     if eval_config.model_name is not None and eval_config.model_name != training_run.base_model:
         raise ValueError(

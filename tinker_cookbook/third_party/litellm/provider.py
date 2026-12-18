@@ -14,7 +14,7 @@ Usage::
     response = await litellm.acompletion(
         model="tinker/my-model",
         messages=[{"role": "user", "content": "Hello!"}],
-        base_model="Qwen/Qwen3-4B-Instruct-2507",
+        base_model="Qwen/Qwen3.5-4B",
     )
 
     # Access raw tokens for training
@@ -67,7 +67,7 @@ class _SamplingResult:
     completion_token_ids: list[int]
     logprobs: list[float] | None
     parsed_message: renderers.Message
-    parse_success: bool
+    termination: renderers.ParseTermination
     model_name: str
 
 
@@ -123,7 +123,7 @@ async def _sample_chat_completion(
     if stop is None:
         stop = renderer.get_stop_sequences()
 
-    sample_response = await sampling_client.sample_async(
+    sample_response = await sampling_client.sample(
         prompt=model_input,
         num_samples=1,
         sampling_params=tinker.SamplingParams(
@@ -139,14 +139,14 @@ async def _sample_chat_completion(
     completion_token_ids: list[int] = seq.tokens
     logprobs: list[float] | None = seq.logprobs
 
-    parsed_message, parse_success = renderer.parse_response(completion_token_ids)
+    parsed_message, termination = renderer.parse_response(completion_token_ids)
 
     return _SamplingResult(
         prompt_token_ids=prompt_token_ids,
         completion_token_ids=completion_token_ids,
         logprobs=logprobs,
         parsed_message=parsed_message,
-        parse_success=parse_success,
+        termination=termination,
         model_name=model_name,
     )
 
@@ -172,7 +172,10 @@ def _sampling_result_to_chat_completion_dict(result: _SamplingResult) -> dict[st
 
     if tool_calls_out:
         finish_reason = "tool_calls"
-    elif result.parse_success:
+    elif result.termination.is_stop_sequence:
+        # Match pre-PR strictness: for RoleColonRenderer, EOS-only termination
+        # is reported as "length" so this provider behaves identically to before
+        # the #685 renderer fix. Eval grading uses is_clean elsewhere.
         finish_reason = "stop"
     else:
         finish_reason = "length"
@@ -334,8 +337,8 @@ class TinkerLiteLLMProvider(CustomLLM):
             tokenizer = get_tokenizer(base_model)
             renderer_name = get_recommended_renderer_name(base_model)
             renderer = renderers.get_renderer(renderer_name, tokenizer)
-            sampling_client = self._get_service_client().create_sampling_client(
-                base_model=base_model
+            sampling_client = (
+                self._get_service_client().create_sampling_client(base_model=base_model).result()
             )
             self._clients[base_model] = _ClientBundle(
                 sampling_client=sampling_client,
@@ -392,7 +395,7 @@ class TinkerLiteLLMProvider(CustomLLM):
         if not base_model:
             raise ValueError(
                 "base_model is required for the Tinker provider. "
-                "Pass it as: litellm.acompletion(..., base_model='Qwen/Qwen3-4B-Instruct-2507')"
+                "Pass it as: litellm.acompletion(..., base_model='Qwen/Qwen3.5-4B')"
             )
 
         bundle = self._get_or_create_client(base_model)
@@ -435,7 +438,7 @@ class TinkerLiteLLMProvider(CustomLLM):
         if not base_model:
             raise ValueError(
                 "base_model is required for the Tinker provider. "
-                "Pass it as: litellm.completion(..., base_model='Qwen/Qwen3-4B-Instruct-2507')"
+                "Pass it as: litellm.completion(..., base_model='Qwen/Qwen3.5-4B')"
             )
 
         bundle = self._get_or_create_client(base_model)

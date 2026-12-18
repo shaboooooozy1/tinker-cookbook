@@ -6,7 +6,7 @@ which contains reasoning traces with chain-of-thought style responses.
 
 Example usage:
     python -m tinker_cookbook.recipes.distillation.off_policy_reasoning \
-        model_name=Qwen/Qwen3-8B-Base \
+        model_name=Qwen/Qwen3.5-9B-Base \
         learning_rate=1e-4 \
         batch_size=128 \
         lora_rank=128 \
@@ -28,7 +28,7 @@ from tinker_cookbook.renderers import Message, TrainOnWhat
 from tinker_cookbook.supervised import train
 from tinker_cookbook.supervised.data import (
     StreamingSupervisedDatasetFromHFDataset,
-    conversation_to_datum,
+    conversation_to_datums,
 )
 from tinker_cookbook.supervised.types import (
     ChatDatasetBuilder,
@@ -61,7 +61,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
             else TrainOnWhat.ALL_ASSISTANT_MESSAGES
         )
 
-        def map_fn(row: dict) -> tinker.Datum:
+        def flatmap_fn(row: dict) -> list[tinker.Datum]:
             # Convert OpenThoughts3 format (from/value) to standard format (role/content)
             conversations = row.get("conversations", [])
             messages: list[Message] = [
@@ -71,7 +71,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
                 }
                 for msg in conversations
             ]
-            return conversation_to_datum(
+            return conversation_to_datums(
                 messages, self.renderer, self.common_config.max_length, train_on_what
             )
 
@@ -79,7 +79,7 @@ class OpenThoughts3Builder(ChatDatasetBuilder):
             hf_dataset=ds,
             batch_size=self.common_config.batch_size,
             length=self.max_prompts,
-            map_fn=map_fn,
+            flatmap_fn=flatmap_fn,
             buffer_size=self.buffer_size,
         )
 
@@ -92,9 +92,9 @@ class CLIConfig:
     """Command-line configuration for SFT on OpenThoughts3."""
 
     # Model configuration
-    model_name: str = "Qwen/Qwen3-8B-Base"
+    model_name: str = "Qwen/Qwen3.5-9B-Base"
     lora_rank: int = 128
-    renderer_name: str | None = "qwen3"
+    renderer_name: str | None = "qwen3_5"
     load_checkpoint_path: str | None = None
 
     # Training hyperparameters
@@ -112,6 +112,9 @@ class CLIConfig:
     log_path: str | None = None
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name, or the
+    # generated run name when wandb_name is unset.
+    session_name: str | None = None
 
     # Evaluation and checkpointing
     eval_every: int = 50
@@ -147,7 +150,7 @@ def cli_main(cli_config: CLIConfig):
             f"{cli_config.lora_rank}rank-{cli_config.learning_rate}lr-"
             f"{cli_config.batch_size}batch-{datetime.now().strftime('%Y-%m-%d-%H-%M')}"
         )
-        log_path = f"/tmp/tinker-examples/distillation/{run_name}"
+        log_path = cli_utils.runs_path("distillation", run_name)
 
     # Create wandb name if not specified
     if cli_config.wandb_name is not None:
@@ -176,6 +179,7 @@ def cli_main(cli_config: CLIConfig):
     config = train.Config(
         log_path=log_path,
         model_name=cli_config.model_name,
+        recipe_name="recipe_distillation_off_policy_reasoning",
         renderer_name=renderer_name,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         dataset_builder=dataset_builder,
@@ -187,6 +191,7 @@ def cli_main(cli_config: CLIConfig):
         base_url=cli_config.base_url,
         wandb_project=cli_config.wandb_project,
         wandb_name=wandb_name,
+        session_name=cli_config.session_name or wandb_name,
         lora_rank=cli_config.lora_rank,
         save_every=cli_config.save_every,
         eval_every=cli_config.eval_every,

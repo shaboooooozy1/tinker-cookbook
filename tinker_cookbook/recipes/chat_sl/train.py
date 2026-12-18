@@ -21,7 +21,7 @@ from tinker_cookbook.utils.lr_scheduling import LRSchedule
 class CLIConfig:
     # Required parameters
     log_path: str | None = None
-    model_name: str = "meta-llama/Llama-3.1-8B"
+    model_name: str = "Qwen/Qwen3.5-9B-Base"
     load_checkpoint_path: str | None = None
     dataset: str = "no_robots"
 
@@ -51,10 +51,17 @@ class CLIConfig:
     # Logging parameters
     wandb_project: str | None = None
     wandb_name: str | None = None
+    # Display name for the Tinker session; defaults to wandb_name, or the
+    # generated run name when wandb_name is unset.
+    session_name: str | None = None
 
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
     max_steps: int | None = None
+
+    # Rolling checkpoint cadence (0 = disabled).
+    rolling_save_every: int = 0
+    rolling_ttl_seconds: int = 7200
 
 
 def get_dataset_builder(
@@ -121,7 +128,7 @@ def cli_main(cli_config: CLIConfig):
     if cli_config.log_path is not None:
         log_path = cli_config.log_path
     else:
-        log_path = f"/tmp/tinker-examples/chat_sl/{run_name}"
+        log_path = cli_utils.runs_path("chat_sl", run_name)
 
     if cli_config.wandb_name is not None:
         wandb_name = cli_config.wandb_name
@@ -138,6 +145,7 @@ def cli_main(cli_config: CLIConfig):
     config = train.Config(
         log_path=log_path,
         model_name=cli_config.model_name,
+        recipe_name="recipe_chat_sl",
         renderer_name=renderer_name,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         dataset_builder=get_dataset_builder(
@@ -160,11 +168,14 @@ def cli_main(cli_config: CLIConfig):
         base_url=cli_config.base_url,
         wandb_project=cli_config.wandb_project,
         wandb_name=wandb_name,
+        session_name=cli_config.session_name or wandb_name,
         lora_rank=cli_config.lora_rank,
         save_every=cli_config.save_every,
         eval_every=cli_config.eval_every,
         infrequent_eval_every=cli_config.infrequent_eval_every,
         max_steps=cli_config.max_steps,
+        rolling_save_every=cli_config.rolling_save_every,
+        rolling_ttl_seconds=cli_config.rolling_ttl_seconds,
     )
     asyncio.run(train.main(config))
 

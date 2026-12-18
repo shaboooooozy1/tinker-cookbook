@@ -29,11 +29,18 @@ def save_model_to_disk(
     tokenizer_name: str,
     is_vision: bool = False,
     trust_remote_code: bool = True,
+    save_original_format: bool = True,
 ) -> None:
-    """Create a tiny model from config and save to disk with tokenizer."""
+    """Create a tiny model from config and save to disk with tokenizer.
+
+    ``save_original_format`` is forwarded to ``save_pretrained``. By default
+    transformers reverts its load-time weight conversions on save; pass
+    ``False`` to write the in-memory layout instead, for architectures whose
+    hub checkpoints already use it (e.g. Qwen3.5 MoE's fused experts).
+    """
     auto_cls = AutoModelForImageTextToText if is_vision else AutoModelForCausalLM
     model = auto_cls.from_config(config, trust_remote_code=trust_remote_code, dtype=torch.float32)
-    model.save_pretrained(path)
+    model.save_pretrained(path, save_original_format=save_original_format)
     tok = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=trust_remote_code)
     tok.save_pretrained(path)
 
@@ -46,15 +53,34 @@ def save_expert_adapter(
     out_dim: int,
     gate_fill: float = FILL_A,
     up_fill: float = FILL_B,
+    down_fill: float | None = None,
     layer_prefix: str = "base_model.model.model.layers.0.mlp.experts",
 ) -> None:
-    """Save a LoRA adapter for expert gate (w1) and up (w3) projections."""
-    weights: dict[str, torch.Tensor] = {}
+    """Save a LoRA adapter for expert projections matching real Tinker shapes.
+
+    Real Tinker adapters use asymmetric broadcast patterns for 3D expert LoRA:
+    - w1 (gate) / w3 (up): lora_A shared ``(1, rank, in_dim)``,
+      lora_B per-expert ``(num_experts, out_dim, rank)``
+    - w2 (down): lora_A per-expert ``(num_experts, rank, out_dim)``,
+      lora_B shared ``(1, in_dim, rank)``
+
+    Set ``down_fill`` to include w2 (down_proj) in the adapter.
+    """
     rank = 1
-    weights[f"{layer_prefix}.w1.lora_A.weight"] = torch.ones(num_experts, rank, in_dim) * gate_fill
-    weights[f"{layer_prefix}.w1.lora_B.weight"] = torch.ones(num_experts, out_dim, rank)
-    weights[f"{layer_prefix}.w3.lora_A.weight"] = torch.ones(num_experts, rank, in_dim) * up_fill
-    weights[f"{layer_prefix}.w3.lora_B.weight"] = torch.ones(num_experts, out_dim, rank)
+    weights: dict[str, torch.Tensor] = {
+        # w1 (gate_proj): A shared, B per-expert
+        f"{layer_prefix}.w1.lora_A.weight": torch.ones(1, rank, in_dim) * gate_fill,
+        f"{layer_prefix}.w1.lora_B.weight": torch.ones(num_experts, out_dim, rank),
+        # w3 (up_proj): A shared, B per-expert
+        f"{layer_prefix}.w3.lora_A.weight": torch.ones(1, rank, in_dim) * up_fill,
+        f"{layer_prefix}.w3.lora_B.weight": torch.ones(num_experts, out_dim, rank),
+    }
+    if down_fill is not None:
+        # w2 (down_proj): A per-expert, B shared (reversed from w1/w3)
+        weights[f"{layer_prefix}.w2.lora_A.weight"] = (
+            torch.ones(num_experts, rank, out_dim) * down_fill
+        )
+        weights[f"{layer_prefix}.w2.lora_B.weight"] = torch.ones(1, in_dim, rank)
 
     path.mkdir(parents=True)
     save_file(weights, str(path / "adapter_model.safetensors"))
@@ -97,6 +123,30 @@ def run_build_and_reload(
     auto_cls = AutoModelForImageTextToText if is_vision else AutoModelForCausalLM
     reloaded = auto_cls.from_pretrained(output_path, trust_remote_code=True, dtype=torch.float32)
     return reloaded.state_dict()
+
+
+def load_merged_tensors(output_dir: Path) -> dict[str, torch.Tensor]:
+    """Load all tensors from a merged output directory (all safetensors shards)."""
+    all_tensors: dict[str, torch.Tensor] = {}
+    for sf in sorted(output_dir.glob("*.safetensors")):
+        all_tensors.update(load_file(str(sf)))
+    return all_tensors
+
+
+def save_minimal_tokenizer(path: Path) -> None:
+    """Write a minimal tokenizer so tests don't need HF downloads."""
+    (path / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"})
+    )
+    (path / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+                "added_tokens": [],
+            }
+        )
+    )
 
 
 def run_build_adapter(

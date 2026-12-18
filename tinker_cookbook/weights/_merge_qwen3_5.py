@@ -5,7 +5,8 @@ fused ``in_proj_qkv`` weight (Q‖K‖V, with potentially unequal dims), but
 Tinker trains separate ``in_proj_q/k/v`` LoRA adapters. All Qwen3.5 models
 are vision-language with the ``model.language_model.*`` key prefix.
 
-Supported models: Qwen3.5-4B, Qwen3.5-27B, Qwen3.5-35B-A3B, Qwen3.5-397B-A17B.
+Supported models: Qwen3.5-4B, Qwen3.5-27B, Qwen3.5-35B-A3B, Qwen3.5-397B-A17B,
+Qwen3.6-27B, Qwen3.6-35B-A3B (same ``qwen3_5`` / ``qwen3_5_moe`` architecture family).
 """
 
 from __future__ import annotations
@@ -46,7 +47,8 @@ def detect_profile(model_config: dict, model_state_keys: set[str]) -> MergeProfi
     are vision-language with the ``model.language_model.*`` key prefix.
 
     Supported models: Qwen3.5-4B, Qwen3.5-27B, Qwen3.5-35B-A3B,
-    Qwen3.5-397B-A17B.
+    Qwen3.5-397B-A17B, Qwen3.6-27B, and Qwen3.6-35B-A3B (same ``qwen3_5`` /
+    ``qwen3_5_moe`` model_type).
     """
     if model_config.get("model_type") not in ("qwen3_5", "qwen3_5_moe"):
         return None
@@ -174,8 +176,6 @@ def plan_merge_ops(
     scaling = validate_adapter_config(adapter_config, profile)
     adapter_weight_names = extract_adapter_weight_names(adapter_weights)
 
-    is_fused = profile.expert_layout in ("fused_interleaved", "fused_concatenated")
-    is_interleaved = profile.expert_layout == "fused_interleaved"
     name_remaps = build_qwen3_5_name_remaps(profile, model_state_keys)
 
     ops: dict[str, list[MergeOp]] = {}
@@ -192,8 +192,6 @@ def plan_merge_ops(
                 continue
             plan_standard_op(target_key, lora_A, lora_B, n, profile, model_state_keys, ops)
         else:
-            plan_expert_ops(
-                target_key, lora_A, lora_B, n, model_state_keys, ops, is_fused, is_interleaved
-            )
+            plan_expert_ops(target_key, lora_A, lora_B, n, profile, model_state_keys, ops)
 
     return ops

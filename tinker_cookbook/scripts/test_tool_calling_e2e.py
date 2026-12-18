@@ -62,20 +62,20 @@ MODEL_CONFIGS = [
         "renderer_name": "qwen3",
     },
     {
-        "model_name": "Qwen/Qwen3-30B-A3B-Instruct-2507",
-        "renderer_name": "qwen3_instruct",
+        "model_name": "Qwen/Qwen3.6-35B-A3B",
+        "renderer_name": "qwen3_5_disable_thinking",
     },
     {
-        "model_name": "meta-llama/Llama-3.1-8B-Instruct",
-        "renderer_name": "llama3",
+        "model_name": "Qwen/Qwen3.5-9B",
+        "renderer_name": "qwen3_5_disable_thinking",
     },
     {
         "model_name": "deepseek-ai/DeepSeek-V3.1",
         "renderer_name": "deepseekv3",
     },
     {
-        "model_name": "moonshotai/Kimi-K2-Thinking",
-        "renderer_name": "kimi_k2",
+        "model_name": "moonshotai/Kimi-K2.6",
+        "renderer_name": "kimi_k26_disable_thinking",
     },
     {
         "model_name": "openai/gpt-oss-20b",
@@ -136,8 +136,8 @@ async def test_model(
     stop_sequences = renderer.get_stop_sequences()
 
     # Create sampling client
-    sampling_client = service_client.create_sampling_client(base_model=model_name)
-    result = await sampling_client.sample_async(
+    sampling_client = service_client.create_sampling_client(base_model=model_name).result()
+    result = await sampling_client.sample(
         prompt=prompt,
         num_samples=1,
         sampling_params=tinker.SamplingParams(
@@ -150,11 +150,11 @@ async def test_model(
     # Parse response
     response_tokens = result.sequences[0].tokens
     raw_response = str(tokenizer.decode(response_tokens))
-    message, parse_success = renderer.parse_response(response_tokens)
+    message, termination = renderer.parse_response(response_tokens)
 
     # Check if we got tool calls
     has_tool_calls = "tool_calls" in message and len(message.get("tool_calls", [])) > 0
-    success = parse_success and has_tool_calls
+    success = termination.is_clean and has_tool_calls
 
     return success, message, raw_response
 
