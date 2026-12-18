@@ -316,9 +316,10 @@ async def compute_early_exit_confidence(
     logprobs = await sampling_client.compute_logprobs(full_input)
 
     # Extract logprobs for the answer tokens.
-    # compute_logprobs returns logprobs[i] = log P(token[i+1] | token[0..i])
-    # So logprobs[answer_start_pos - 1] = log P(first_answer_token | prefix)
-    answer_lps = logprobs[answer_start_pos - 1 : answer_start_pos - 1 + len(answer_tokens)]
+    # compute_logprobs returns one entry per input token: logprobs[i] =
+    # log P(token[i] | token[0..i-1]), with None at position 0.
+    # So logprobs[answer_start_pos] = log P(first_answer_token | prefix)
+    answer_lps = logprobs[answer_start_pos : answer_start_pos + len(answer_tokens)]
 
     if not answer_lps:
         return 0.0

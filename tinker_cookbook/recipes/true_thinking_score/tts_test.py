@@ -1,8 +1,15 @@
 """Unit tests for TTS computation utilities (no API needed)."""
 
+import asyncio
+import math
 import random
+from typing import cast
 
+import tinker
+
+from tinker_cookbook import renderers
 from tinker_cookbook.recipes.true_thinking_score.tts import (
+    compute_early_exit_confidence,
     has_numbers,
     is_self_verification_step,
     perturb_numbers,
@@ -137,3 +144,45 @@ class TestIsSelfVerification:
     def test_non_verification(self):
         assert not is_self_verification_step("The sum of 1 to 10 is 55")
         assert not is_self_verification_step("Using the formula n*(n+1)/2")
+
+
+class _CharTokenizer:
+    """One token per character, so token positions are easy to follow."""
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [ord(c) for c in text]
+
+
+class _FakeRenderer:
+    tokenizer = _CharTokenizer()
+
+    def build_generation_prompt(self, messages: list[renderers.Message]) -> tinker.ModelInput:
+        return tinker.ModelInput.from_ints([1, 2, 3])
+
+
+class _FakeSamplingClient:
+    """Returns compute_logprobs' shape: None first, then log P(token[i] | token[:i])."""
+
+    def __init__(self, n_answer_tokens: int):
+        self.n_answer_tokens = n_answer_tokens
+
+    async def compute_logprobs(self, prompt: tinker.ModelInput) -> list[float | None]:
+        n_context = prompt.length - self.n_answer_tokens
+        # Context tokens are unlikely; every answer token has probability 1/2.
+        return [None] + [-10.0] * (n_context - 1) + [math.log(0.5)] * self.n_answer_tokens
+
+
+class TestEarlyExitConfidence:
+    def test_scores_exactly_the_answer_tokens(self):
+        answer = "42"
+        n_answer_tokens = len(answer + "}")
+        confidence = asyncio.run(
+            compute_early_exit_confidence(
+                cast(tinker.SamplingClient, _FakeSamplingClient(n_answer_tokens)),
+                cast(renderers.Renderer, _FakeRenderer()),
+                question="What is 6 * 7?",
+                cot_prefix="6 * 7 = 42",
+                answer_str=answer,
+            )
+        )
+        assert math.isclose(confidence, 0.5**n_answer_tokens)
